@@ -1,24 +1,29 @@
+
 --[[
-    xTime sdbf  |  Wind-UI <3
-    afafaf you a femboy :3
-    aawgawgaegkeah open source >;/
+    xTime OP  |  Wind-UI  |  v4.4
+    - Silent Aim NPC: no FOV circle, no settings needed. Turn it ON and it works.
+    - Many bug fixes (see changelog in the chat).
 ]]
 
 ----------------------------------------------------------------------
 -- Services
 ----------------------------------------------------------------------
-local Players          = game:GetService("Players")
-local RunService       = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local CoreGui          = game:GetService("CoreGui")
-local Workspace        = game:GetService("Workspace")
-local StatsService     = game:GetService("Stats")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local CoreGui           = game:GetService("CoreGui")
+local Workspace         = game:GetService("Workspace")
+local StatsService      = game:GetService("Stats")
 
 local lp = Players.LocalPlayer
 local playerGui = lp:WaitForChild("PlayerGui")
 
 local LOGO = "rbxassetid://117164894132845"
-local APP_NAME = "xTime sdbf"
+local APP_NAME = "xTime OP"
+
+local localPlayer = Players.LocalPlayer
+
+localPlayer.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
 
 ----------------------------------------------------------------------
 -- Clean up previous runs (including the older "SBDF Hub" build)
@@ -42,6 +47,24 @@ local DEFAULTS = {
     Settle = 25,
     AzureAutoE = true,
 
+    -- Silent Aim NPC (works out of the box, 360 degrees, no FOV)
+    SilentAim = false,
+    SilentAlwaysHit = true,
+    SilentBulletTP = true,
+    SilentHitChance = 100,
+    SilentAimPart = "Head",       -- Head | HumanoidRootPart | Torso | Nearest | Both | Random
+    SilentPriority = "Crosshair", -- Crosshair | Distance | LowestHP
+    SilentSticky = true,
+    SilentWallCheck = false,
+    SilentDeadCheck = true,
+    SilentDistanceLimit = true,
+    SilentMaxDistance = 1000,
+    SilentAutoPrediction = true,
+    SilentPrediction = 0.145,
+    SilentHighlight = true,
+    SilentHighlightColor = Color3.fromRGB(255, 60, 60),
+    SilentShowInfo = false,
+
     -- NPC Reach
     ReachEnabled = false,
     ReachDistance = 15,
@@ -57,19 +80,12 @@ local DEFAULTS = {
     ReachWallCheck = false,
     ReachRandom = false,
     ReachRandomStrength = 2,
-    ReachInstaKill = false,
-    ReachInstaKillParts = 12,
-    ReachInstaKillRate = 0.05,
-    ReachTouchKill = false,
-    ReachTouchRange = 8,
-    ReachShowVisualizer = true,
+    ReachShowVisualizer = false, -- off by default (no circles on screen)
     ReachVisualizerTransparency = 0.85,
 
     -- Performance
     PerfMode = "Balanced",
     PerfMaxTargets = 6,
-    PerfKillThrottle = 0.15,
-    PerfRemoteCooldown = 0.5,
 
     -- Auto Clicker
     AutoClick = false,
@@ -110,12 +126,12 @@ for key, value in pairs(DEFAULTS) do
     end
 end
 if Config.ShowButtons == nil then
-    Config.ShowButtons = UserInputService.TouchEnabled -- on by default for phones/tablets
+    Config.ShowButtons = UserInputService.TouchEnabled
 end
 
 -- Never start with these switched on
-for _, key in ipairs({ "AutoParry", "ReachEnabled", "AutoClick", "TPWalk", "FloatEnabled",
-    "ESPEnabled", "ReachInstaKill", "ReachTouchKill", "BossLock", "BossOrbit" }) do
+for _, key in ipairs({ "AutoParry", "SilentAim", "ReachEnabled", "AutoClick", "TPWalk", "FloatEnabled",
+    "ESPEnabled", "BossLock", "BossOrbit" }) do
     Config[key] = false
 end
 
@@ -166,10 +182,14 @@ _G.XTIME_CLEANUP = cleanup
 -- Shared state / helpers
 ----------------------------------------------------------------------
 local Shared = {
-    parryBusy = false,       -- Reach + Auto Clicker pause while Parry swaps tools
-    platformY = nil,         -- Floating Ground height (Boss Orbit respects it)
+    parryBusy = false,       -- Reach + Auto Clicker + Silent Aim pause while Parry swaps tools
+    platformY = nil,
     platformLocked = false,
     lastActivated = 0,       -- last time a tool was activated (manual or auto)
+    lastInput = 0,           -- last attack/skill input
+    mouseHeld = false,
+    swinging = false,
+    restoreHandleFor = nil,
 }
 
 local function getRoot(model)
@@ -190,6 +210,23 @@ local function getPing()
     return (ok and type(value) == "number") and value or 0
 end
 
+local function safeUnit(vector, fallback)
+    if vector.Magnitude > 0.001 then
+        return vector.Unit
+    end
+    return fallback or Vector3.new(0, 0, -1)
+end
+
+-- Our own raycasts must never be redirected by the Silent Aim hook.
+local rayBusy = false
+local function safeRaycast(origin, direction, params)
+    rayBusy = true
+    local ok, result = pcall(Workspace.Raycast, Workspace, origin, direction, params)
+    rayBusy = false
+    if ok then return result end
+    return nil
+end
+
 local function guiParent()
     local ok, parent = pcall(function()
         return (typeof(gethui) == "function" and gethui()) or CoreGui
@@ -202,6 +239,68 @@ local function mountGui(gui)
     if not ok or not gui.Parent then
         gui.Parent = playerGui
     end
+end
+
+----------------------------------------------------------------------
+-- Tool tracking (shared by Reach / Auto Clicker / Silent Aim)
+----------------------------------------------------------------------
+do
+local hookedTools = setmetatable({}, { __mode = "k" })
+
+local function hookTool(tool)
+    if not tool:IsA("Tool") or hookedTools[tool] then return end
+    hookedTools[tool] = true
+
+    bind(tool.Activated, function()
+        Shared.swinging = true
+        Shared.lastActivated = os.clock()
+    end)
+    bind(tool.Deactivated, function() Shared.swinging = false end)
+    bind(tool.Equipped, function() Shared.swinging = false end)
+    bind(tool.Unequipped, function()
+        Shared.swinging = false
+        local restore = Shared.restoreHandleFor
+        if restore then pcall(restore, tool) end
+    end)
+end
+
+local function hookCharacterTools(character)
+    for _, child in ipairs(character:GetChildren()) do
+        hookTool(child)
+    end
+    bind(character.ChildAdded, hookTool)
+end
+
+bind(lp.CharacterAdded, hookCharacterTools)
+if lp.Character then hookCharacterTools(lp.Character) end
+
+-- Attack / skill input (movement keys and UI clicks are ignored)
+local MOVE_KEYS = {
+    [Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true, [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
+    [Enum.KeyCode.Space] = true, [Enum.KeyCode.LeftShift] = true, [Enum.KeyCode.RightShift] = true,
+    [Enum.KeyCode.LeftControl] = true, [Enum.KeyCode.Up] = true, [Enum.KeyCode.Down] = true,
+    [Enum.KeyCode.Left] = true, [Enum.KeyCode.Right] = true, [Enum.KeyCode.Tab] = true,
+}
+
+bind(UserInputService.InputBegan, function(input, processed)
+    if processed then return end
+    local inputType = input.UserInputType
+    if inputType == Enum.UserInputType.MouseButton1 then
+        Shared.mouseHeld = true
+        Shared.lastInput = os.clock()
+    elseif inputType == Enum.UserInputType.MouseButton2 then
+        Shared.lastInput = os.clock()
+    elseif inputType == Enum.UserInputType.Keyboard and not MOVE_KEYS[input.KeyCode] then
+        Shared.lastInput = os.clock()
+    end
+end)
+
+bind(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        Shared.mouseHeld = false
+        Shared.lastInput = os.clock()
+    end
+end)
 end
 
 ----------------------------------------------------------------------
@@ -256,13 +355,14 @@ end)
 ----------------------------------------------------------------------
 -- ===================== AUTO PARRY ==================================
 ----------------------------------------------------------------------
+local telemetry = { parries = 0, latency = nil, ping = 0 }
+local refreshStatus
+
+do
 local TRIGGER_ID = "214269134"
 local TOOL_IVORY = "Ivory Periastron"
 local TOOL_AZURE = "Azure Periastron"
 local TORSO_NAMES = { Torso = true, UpperTorso = true }
-
-local telemetry = { parries = 0, latency = nil, ping = 0 }
-local refreshStatus
 
 local function findTool(name)
     local character = lp.Character
@@ -309,8 +409,8 @@ local lastTrigger = 0
 local function computeDelay()
     local ms
     if Config.Humanize then
-        local low = math.min(Config.HumanizeMin, Config.HumanizeMax)
-        local high = math.max(Config.HumanizeMin, Config.HumanizeMax)
+        local low = math.floor(math.min(Config.HumanizeMin, Config.HumanizeMax))
+        local high = math.floor(math.max(Config.HumanizeMin, Config.HumanizeMax))
         ms = math.random(low, high)
     else
         ms = Config.Delay
@@ -438,6 +538,7 @@ end)
 
 bind(lp.CharacterAdded, hookParryCharacter)
 if lp.Character then hookParryCharacter(lp.Character) end
+end
 
 ----------------------------------------------------------------------
 -- ===================== NPC CACHE (shared) ==========================
@@ -491,15 +592,15 @@ end)
 
 task.spawn(scanNPCs)
 
--- NPC models only (players are always excluded). Rebuilt at most once per second.
+-- NPC models only (players are always excluded).
 local function getNPCs()
     local now = os.clock()
-    if npcListDirty and now - npcListBuiltAt > 1 then
+    if (npcListDirty and now - npcListBuiltAt > 0.15) or now - npcListBuiltAt > 2 then
         npcListBuiltAt = now
         npcListDirty = false
         npcList = {}
         for model in pairs(npcSet) do
-            if model.Parent and not isPlayerCharacter(model) then
+            if model.Parent and model:IsDescendantOf(Workspace) and not isPlayerCharacter(model) then
                 npcList[#npcList + 1] = model
             end
         end
@@ -507,36 +608,771 @@ local function getNPCs()
     return npcList
 end
 
-----------------------------------------------------------------------
--- ===================== BOSS LOCK / ORBIT ===========================
-----------------------------------------------------------------------
-local bossTarget
-local orbitAngle = 0
-local setTargetLabel
+local function isDeadNPC(model)
+    if not model or not model.Parent then return true end
+    local humanoid = getHumanoid(model)
+    if not humanoid then return true end
+    if humanoid.Health <= 0 then return true end
+    if humanoid:GetState() == Enum.HumanoidStateType.Dead then return true end
 
-local function scanForBoss(container, origin, best, bestDistance, depth)
-    for _, object in ipairs(container:GetChildren()) do
-        if object:IsA("Model") then
-            local humanoid = object:FindFirstChildOfClass("Humanoid")
-            if humanoid then
-                if object ~= lp.Character and humanoid.Health > 0
-                    and not Players:GetPlayerFromCharacter(object) then
-                    local root = getRoot(object)
-                    if root then
-                        local distance = (root.Position - origin).Magnitude
-                        if distance < bestDistance then
-                            best, bestDistance = object, distance
+    local bodyEffects = model:FindFirstChild("BodyEffects")
+    if bodyEffects then
+        local ko = bodyEffects:FindFirstChild("K.O") or bodyEffects:FindFirstChild("KO")
+        if ko and ko.Value == true then return true end
+    end
+
+    local ko = model:FindFirstChild("K.O") or model:FindFirstChild("KO") or model:FindFirstChild("Dead") or model:FindFirstChild("IsDead")
+    if ko and ((ko:IsA("BoolValue") and ko.Value == true) or (ko:IsA("IntValue") and ko.Value > 0)) then
+        return true
+    end
+    return false
+end
+
+----------------------------------------------------------------------
+-- ===================== SILENT AIM NPC ==============================
+-- No FOV circle. Turn it ON: it locks the best NPC around you (360 deg)
+-- and redirects your shots whenever you attack / use a skill.
+----------------------------------------------------------------------
+local setSilentStatusLabel
+local resetSilentTarget
+
+do
+local mouse = lp:GetMouse()
+
+-- Cached state. Hooks only read this table (no searching inside hooks).
+local S = {
+    model = nil,
+    part = nil,
+    root = nil,
+    myPos = nil,
+    hasTool = false,
+    ping = 0,
+}
+
+resetSilentTarget = function()
+    S.model, S.part, S.root = nil, nil, nil
+end
+
+local AIM_FALLBACK_PARTS = {
+    "Head", "HumanoidRootPart", "UpperTorso", "Torso", "LowerTorso",
+    "RightUpperArm", "LeftUpperArm", "RightArm", "LeftArm",
+    "RightUpperLeg", "LeftUpperLeg", "RightLeg", "LeftLeg",
+}
+
+local REMOTE_KEYWORDS = {
+    "fire", "hit", "attack", "damage", "shoot", "shot", "bullet", "ray",
+    "cast", "gun", "weapon", "proj", "throw", "skill", "ability", "combat",
+    "mouse", "input", "click", "activate", "use", "aim", "target", "strike",
+    "slash", "blast", "beam", "punch", "swing", "magic", "arrow", "bolt",
+}
+
+local REMOTE_BLOCKLIST = {
+    "adonis", "anticheat", "chat", "saymessage", "analytics", "log", "ping",
+    "heartbeat", "walk", "move", "jump", "camera", "sound", "music",
+}
+
+local function isPartVisible(targetPart, targetModel)
+    local cam = Workspace.CurrentCamera
+    if not cam or not targetPart then return false end
+
+    local origin = cam.CFrame.Position
+    local direction = targetPart.Position - origin
+    if direction.Magnitude < 0.5 then return true end
+
+    local filter = { cam }
+    if lp.Character then filter[#filter + 1] = lp.Character end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = filter
+    params.IgnoreWater = true
+
+    local result = safeRaycast(origin, direction, params)
+    if not result then return true end
+    return result.Instance:IsDescendantOf(targetModel)
+end
+
+local function getPrimaryAimPart(model)
+    local mode = Config.SilentAimPart
+    if mode == "Head" then
+        return model:FindFirstChild("Head") or getRoot(model)
+    elseif mode == "HumanoidRootPart" then
+        return model:FindFirstChild("HumanoidRootPart") or getRoot(model) or model:FindFirstChild("Head")
+    elseif mode == "Torso" then
+        return model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or getRoot(model)
+    elseif mode == "Both" then
+        local head = model:FindFirstChild("Head")
+        local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or getRoot(model)
+        if head and torso then
+            return (os.clock() % 0.8 > 0.4) and head or torso
+        end
+        return head or torso
+    elseif mode == "Random" then
+        local candidates = {}
+        for _, name in ipairs({ "Head", "HumanoidRootPart", "UpperTorso", "Torso" }) do
+            local p = model:FindFirstChild(name)
+            if p and p:IsA("BasePart") then candidates[#candidates + 1] = p end
+        end
+        if #candidates > 0 then
+            return candidates[math.random(1, #candidates)]
+        end
+    elseif mode == "Nearest" then
+        local cam = Workspace.CurrentCamera
+        if cam then
+            local center = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+            local bestPart, bestDist = nil, math.huge
+            for _, name in ipairs(AIM_FALLBACK_PARTS) do
+                local part = model:FindFirstChild(name)
+                if part and part:IsA("BasePart") then
+                    local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+                    if onScreen then
+                        local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if d < bestDist then
+                            bestPart, bestDist = part, d
                         end
                     end
                 end
-            elseif depth < 4 then
-                best, bestDistance = scanForBoss(object, origin, best, bestDistance, depth + 1)
             end
-        elseif object:IsA("Folder") and depth < 4 then
-            best, bestDistance = scanForBoss(object, origin, best, bestDistance, depth + 1)
+            if bestPart then return bestPart end
         end
     end
-    return best, bestDistance
+    return getRoot(model) or model:FindFirstChild("Head") or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function resolveSilentTargetPart(model)
+    local primary = getPrimaryAimPart(model)
+    if not primary then return nil end
+
+    -- Bullet Teleport ignores walls, so no visibility check is needed
+    if not (Config.SilentWallCheck and not Config.SilentBulletTP) then
+        return primary
+    end
+
+    if isPartVisible(primary, model) then
+        return primary
+    end
+
+    for _, name in ipairs(AIM_FALLBACK_PARTS) do
+        local part = model:FindFirstChild(name)
+        if part and part:IsA("BasePart") and part ~= primary and isPartVisible(part, model) then
+            return part
+        end
+    end
+    return nil
+end
+
+local function isDynamicPartMode()
+    local mode = Config.SilentAimPart
+    return mode == "Both" or mode == "Random" or mode == "Nearest"
+end
+
+-- Returns part, root, score for a candidate NPC (or nil if it cannot be targeted)
+local function evaluate(model, myPos, camPos, camLook)
+    if isPlayerCharacter(model) then return nil end
+    if Config.SilentDeadCheck and isDeadNPC(model) then return nil end
+
+    local root = getRoot(model) or model:FindFirstChild("Head")
+    if not root then return nil end
+
+    local dist = (root.Position - myPos).Magnitude
+    if Config.SilentDistanceLimit and dist > Config.SilentMaxDistance then return nil end
+
+    local part = resolveSilentTargetPart(model)
+    if not part then return nil end
+
+    local score
+    if Config.SilentPriority == "Distance" then
+        score = dist
+    elseif Config.SilentPriority == "LowestHP" then
+        local hum = getHumanoid(model)
+        score = (hum and hum.Health or 100) + dist * 0.01
+    else -- Crosshair: angle between the camera look direction and the target (works 360 degrees)
+        local dir = part.Position - camPos
+        if dir.Magnitude < 0.001 then
+            score = 0
+        else
+            score = math.deg(math.acos(math.clamp(camLook:Dot(dir.Unit), -1, 1)))
+        end
+    end
+    return part, root, score
+end
+
+local lastStatus, lastStatusAt = "", 0
+local function pushStatus(text)
+    local now = os.clock()
+    if text == lastStatus or now - lastStatusAt < 0.25 then return end
+    lastStatus, lastStatusAt = text, now
+    if setSilentStatusLabel then setSilentStatusLabel(text) end
+end
+
+local function updateSilentTarget()
+    local cam = Workspace.CurrentCamera
+    local character = lp.Character
+    local myRoot = character and getRoot(character)
+
+    S.hasTool = character ~= nil and character:FindFirstChildOfClass("Tool") ~= nil
+    S.ping = math.clamp(getPing() / 1000, 0, 0.35)
+    S.myPos = myRoot and myRoot.Position or nil
+
+    if not (Config.SilentAim and cam and myRoot) then
+        resetSilentTarget()
+        return
+    end
+
+    local myPos = myRoot.Position
+    local camPos = cam.CFrame.Position
+    local camLook = cam.CFrame.LookVector
+
+    -- Keep the current target while it is still valid (Sticky Aim)
+    local current = S.model
+    if Config.SilentSticky and current and current.Parent and not isPlayerCharacter(current) then
+        if not (Config.SilentDeadCheck and isDeadNPC(current)) then
+            local part = S.part
+            local needResolve = isDynamicPartMode()
+                or not (part and part.Parent and part:IsDescendantOf(current))
+                or (Config.SilentWallCheck and not Config.SilentBulletTP)
+            if needResolve then
+                part = resolveSilentTargetPart(current)
+            end
+            local root = getRoot(current) or current:FindFirstChild("Head")
+            if part and root then
+                local dist = (root.Position - myPos).Magnitude
+                if (not Config.SilentDistanceLimit) or dist <= Config.SilentMaxDistance then
+                    S.part, S.root = part, root
+                    return
+                end
+            end
+        end
+    end
+
+    -- Search for the best NPC
+    local list = getNPCs()
+    if #list > 40 then
+        local sorted = table.clone(list)
+        table.sort(sorted, function(a, b)
+            local ra, rb = getRoot(a), getRoot(b)
+            if not ra then return false end
+            if not rb then return true end
+            return (ra.Position - myPos).Magnitude < (rb.Position - myPos).Magnitude
+        end)
+        list = {}
+        for i = 1, 40 do list[i] = sorted[i] end
+    end
+
+    local bestModel, bestPart, bestRoot, bestScore = nil, nil, nil, math.huge
+    for _, model in ipairs(list) do
+        if model and model.Parent then
+            local part, root, score = evaluate(model, myPos, camPos, camLook)
+            if part and score < bestScore then
+                bestModel, bestPart, bestRoot, bestScore = model, part, root, score
+            end
+        end
+    end
+
+    S.model, S.part, S.root = bestModel, bestPart, bestRoot
+end
+
+-- Target refresh (20 times per second, never inside a hook)
+do
+    local acc = 0
+    bind(RunService.Heartbeat, function(dt)
+        acc = acc + dt
+        if acc < 0.05 then return end
+        acc = 0
+        local ok, err = pcall(updateSilentTarget)
+        if not ok then
+            warn("[xTime] silent aim error: " .. tostring(err))
+        end
+    end)
+end
+
+-- True when the player is actually attacking / using a skill (so we don't hijack normal game raycasts)
+local function isFiring()
+    if not S.hasTool then return false end
+    local now = os.clock()
+    return Shared.mouseHeld
+        or now - Shared.lastInput < 0.6
+        or now - Shared.lastActivated < 0.6
+end
+
+local function shouldSilentHit()
+    if Config.SilentAlwaysHit or Config.SilentHitChance >= 100 then
+        return true
+    end
+    if Config.SilentHitChance <= 0 then
+        return false
+    end
+    return math.random(1, 100) <= Config.SilentHitChance
+end
+
+-- exact = true for instant client-side raycasts (no prediction needed)
+local function aimPosition(exact)
+    local part = S.part
+    local basePos = part.Position
+    if exact then return basePos end
+
+    local root = S.root or part
+    local vel = root.AssemblyLinearVelocity or Vector3.zero
+    if vel.Magnitude <= 0.5 then return basePos end
+
+    local pred = Config.SilentPrediction or 0
+    if Config.SilentAutoPrediction then
+        pred = S.ping + pred * 0.45
+    end
+    if pred <= 0 then return basePos end
+
+    local offset = Vector3.new(vel.X, vel.Y * 0.35, vel.Z) * pred
+
+    if S.myPos then
+        local dist = (basePos - S.myPos).Magnitude
+        if dist < 25 then
+            offset = offset * math.clamp(dist / 25, 0.15, 1)
+        end
+    end
+    return basePos + offset
+end
+
+local function bulletOrigin(origin, aimPos, targetPart)
+    if not (Config.SilentBulletTP and targetPart and aimPos) then
+        return origin
+    end
+    local dir = safeUnit(aimPos - (origin or aimPos))
+    local radius = math.clamp(targetPart.Size.Magnitude * 0.35, 0.75, 2.2)
+    return aimPos - (dir * radius)
+end
+
+local remoteVerdict = setmetatable({}, { __mode = "k" })
+
+local function classifyRemote(remote)
+    local cached = remoteVerdict[remote]
+    if cached ~= nil then return cached end
+
+    local verdict = "args"
+    local nameLower = string.lower(remote.Name)
+
+    local blocked = false
+    for _, word in ipairs(REMOTE_BLOCKLIST) do
+        if string.find(nameLower, word, 1, true) then
+            blocked = true
+            break
+        end
+    end
+
+    if blocked then
+        verdict = false
+    elseif remote:FindFirstAncestorOfClass("Tool") then
+        verdict = true
+    elseif lp.Character and remote:IsDescendantOf(lp.Character) then
+        verdict = true
+    else
+        for _, kw in ipairs(REMOTE_KEYWORDS) do
+            if string.find(nameLower, kw, 1, true) then
+                verdict = true
+                break
+            end
+        end
+    end
+
+    remoteVerdict[remote] = verdict
+    return verdict
+end
+
+local function isCombatRemote(remote, args)
+    if typeof(remote) ~= "Instance" then return false end
+
+    -- Never touch AutoParry's E key press
+    if args.n == 1 and typeof(args[1]) == "EnumItem" then
+        return false
+    end
+
+    local verdict = classifyRemote(remote)
+    if verdict == "args" then
+        if Config.SilentAlwaysHit and S.hasTool then
+            for i = 1, args.n do
+                local t = typeof(args[i])
+                if t == "Ray" or t == "Vector3" or t == "CFrame" then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+    return verdict
+end
+
+local function rewriteRemoteArgs(args, targetPart)
+    local aimPos = aimPosition(false)
+    if not aimPos then return args, false end
+
+    local cam = Workspace.CurrentCamera
+    local refOrigin = S.myPos or (cam and cam.CFrame.Position) or aimPos
+
+    local vec3Indices = {}
+    for i = 1, args.n do
+        if typeof(args[i]) == "Vector3" then
+            vec3Indices[#vec3Indices + 1] = i
+        end
+    end
+
+    local firstVecIsOrigin = false
+    if #vec3Indices >= 2 then
+        local firstVec = args[vec3Indices[1]]
+        if (firstVec - refOrigin).Magnitude < 18 then
+            firstVecIsOrigin = true
+            refOrigin = firstVec
+        end
+    end
+
+    local tpOrigin = bulletOrigin(refOrigin, aimPos, targetPart)
+    local effectiveOrigin = Config.SilentBulletTP and tpOrigin or refOrigin
+    local aimUnit = safeUnit(aimPos - effectiveOrigin)
+
+    local newArgs = { n = args.n }
+    local modified = false
+
+    for i = 1, args.n do
+        local arg = args[i]
+        local argType = typeof(arg)
+
+        if argType == "Vector3" then
+            if firstVecIsOrigin and i == vec3Indices[1] then
+                if Config.SilentBulletTP then
+                    newArgs[i] = tpOrigin
+                    modified = true
+                else
+                    newArgs[i] = arg
+                end
+            elseif arg.Magnitude >= 0.95 and arg.Magnitude <= 1.05 then
+                newArgs[i] = aimUnit -- unit direction
+                modified = true
+            elseif #vec3Indices >= 2 and firstVecIsOrigin and arg.Magnitude < 2500
+                and (arg - refOrigin).Magnitude > (aimPos - refOrigin).Magnitude * 1.8 then
+                newArgs[i] = aimUnit * arg.Magnitude -- scaled direction
+                modified = true
+            else
+                newArgs[i] = aimPos -- target position
+                modified = true
+            end
+        elseif argType == "CFrame" then
+            if (arg.Position - refOrigin).Magnitude < 18 then
+                local cfOrigin = Config.SilentBulletTP and tpOrigin or arg.Position
+                newArgs[i] = CFrame.new(cfOrigin, aimPos)
+            else
+                newArgs[i] = CFrame.new(aimPos, aimPos + aimUnit)
+            end
+            modified = true
+        elseif argType == "Ray" then
+            local rayOrigin = Config.SilentBulletTP and bulletOrigin(arg.Origin, aimPos, targetPart) or arg.Origin
+            local rayLen = math.max(arg.Direction.Magnitude, (aimPos - rayOrigin).Magnitude + 30)
+            newArgs[i] = Ray.new(rayOrigin, safeUnit(aimPos - rayOrigin) * rayLen)
+            modified = true
+        elseif argType == "Instance" and arg:IsA("BasePart") then
+            if not (lp.Character and arg:IsDescendantOf(lp.Character)) then
+                newArgs[i] = targetPart
+                modified = true
+            else
+                newArgs[i] = arg
+            end
+        elseif argType == "table" then
+            local tblCopy = nil
+            local function setField(k, v)
+                if not tblCopy then
+                    tblCopy = table.clone(arg)
+                end
+                tblCopy[k] = v
+                modified = true
+            end
+
+            for k, v in pairs(arg) do
+                if type(k) == "string" then
+                    local kl = string.lower(k)
+                    local vt = typeof(v)
+                    if vt == "Vector3" then
+                        if kl == "origin" or kl == "start" or kl == "startpos" or kl == "from" or kl == "muzzle" then
+                            if Config.SilentBulletTP then setField(k, tpOrigin) end
+                        elseif kl == "direction" or kl == "dir" or kl == "lookvector" or kl == "normal" then
+                            setField(k, v.Magnitude > 1.5 and (aimUnit * v.Magnitude) or aimUnit)
+                        elseif kl == "hit" or kl == "position" or kl == "pos" or kl == "hitpos" or kl == "hitposition"
+                            or kl == "targetpos" or kl == "targetposition" or kl == "endpos" or kl == "mousepos" or kl == "point" then
+                            setField(k, aimPos)
+                        end
+                    elseif vt == "CFrame" then
+                        if kl == "hit" or kl == "cframe" or kl == "target" or kl == "mousehit" then
+                            setField(k, CFrame.new(aimPos, aimPos + aimUnit))
+                        elseif kl == "origin" or kl == "start" then
+                            local cfOrigin = Config.SilentBulletTP and tpOrigin or v.Position
+                            setField(k, CFrame.new(cfOrigin, aimPos))
+                        end
+                    elseif vt == "Instance" and v:IsA("BasePart") then
+                        if kl == "hit" or kl == "hitpart" or kl == "part" or kl == "target" or kl == "instance" then
+                            setField(k, targetPart)
+                        end
+                    end
+                end
+            end
+            newArgs[i] = tblCopy or arg
+        else
+            newArgs[i] = arg
+        end
+    end
+
+    return newArgs, modified
+end
+
+-- Hooks: one global dispatcher so re-running the script never stacks hooks
+if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
+    local wrap = (typeof(newcclosure) == "function") and newcclosure or function(f) return f end
+    local setMethod = (typeof(setnamecallmethod) == "function") and setnamecallmethod or nil
+    local checkCaller = (typeof(checkcaller) == "function") and checkcaller or nil
+
+    if not _G.XTIME_HOOKS_INSTALLED then
+        _G.XTIME_HOOKS_INSTALLED = true
+
+        local origNamecall
+        origNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+            local handler = _G.XTIME_NAMECALL_HOOK
+            if handler then
+                return handler(origNamecall, self, ...)
+            end
+            return origNamecall(self, ...)
+        end))
+
+        local origIndex
+        origIndex = hookmetamethod(game, "__index", wrap(function(self, key)
+            local handler = _G.XTIME_INDEX_HOOK
+            if handler then
+                return handler(origIndex, self, key)
+            end
+            return origIndex(self, key)
+        end))
+    end
+
+    -- The namecall method can be overwritten by other calls, so restore it before calling the original
+    local function callOrig(orig, method, self, ...)
+        if setMethod then setMethod(method) end
+        return orig(self, ...)
+    end
+
+    _G.XTIME_NAMECALL_HOOK = function(orig, self, ...)
+        if not running or not Config.SilentAim or rayBusy or Shared.parryBusy
+            or not S.part or not isFiring() then
+            return orig(self, ...)
+        end
+        if checkCaller and checkCaller() then
+            return orig(self, ...)
+        end
+
+        local method = getnamecallmethod()
+
+        if method == "Raycast" and self == Workspace then
+            if shouldSilentHit() then
+                local args = table.pack(...)
+                local origin, direction = args[1], args[2]
+                if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                    local exactPos = aimPosition(true)
+                    local newOrigin = Config.SilentBulletTP and bulletOrigin(origin, exactPos, S.part) or origin
+                    local dist = (exactPos - newOrigin).Magnitude
+                    local rayLen = math.max(direction.Magnitude, dist + 35)
+                    local newDir = safeUnit(exactPos - newOrigin, direction.Magnitude > 0 and direction.Unit or nil) * rayLen
+                    return callOrig(orig, method, self, newOrigin, newDir, args[3])
+                end
+            end
+
+        elseif (method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList"
+            or method == "FindPartOnRayWithWhitelist") and self == Workspace then
+            if shouldSilentHit() then
+                local args = table.pack(...)
+                local ray = args[1]
+                if typeof(ray) == "Ray" then
+                    local exactPos = aimPosition(true)
+                    local newOrigin = Config.SilentBulletTP and bulletOrigin(ray.Origin, exactPos, S.part) or ray.Origin
+                    local dist = (exactPos - newOrigin).Magnitude
+                    local rayLen = math.max(ray.Direction.Magnitude, dist + 35)
+                    if dist > 0.001 then
+                        args[1] = Ray.new(newOrigin, (exactPos - newOrigin).Unit * rayLen)
+                        return callOrig(orig, method, self, table.unpack(args, 1, args.n))
+                    end
+                end
+            end
+
+        elseif (method == "ViewportPointToRay" or method == "ScreenPointToRay")
+            and self == Workspace.CurrentCamera then
+            if shouldSilentHit() then
+                local cam = Workspace.CurrentCamera
+                if cam then
+                    local exactPos = aimPosition(true)
+                    local camPos = cam.CFrame.Position
+                    local rayOrigin = Config.SilentBulletTP and bulletOrigin(camPos, exactPos, S.part) or camPos
+                    local delta = exactPos - rayOrigin
+                    if delta.Magnitude > 0.001 then
+                        return Ray.new(rayOrigin, delta.Unit)
+                    end
+                end
+            end
+
+        elseif method == "GetMouseLocation" and self == UserInputService then
+            if shouldSilentHit() then
+                local cam = Workspace.CurrentCamera
+                if cam then
+                    local sp, onScreen = cam:WorldToViewportPoint(aimPosition(false))
+                    if onScreen and sp.Z > 0 then
+                        return Vector2.new(sp.X, sp.Y)
+                    end
+                end
+            end
+
+        elseif (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+            local args = table.pack(...)
+            if isCombatRemote(self, args) and shouldSilentHit() then
+                local newArgs, modified = rewriteRemoteArgs(args, S.part)
+                if modified then
+                    return callOrig(orig, method, self, table.unpack(newArgs, 1, args.n))
+                end
+            end
+        end
+
+        return callOrig(orig, method, self, ...)
+    end
+
+    _G.XTIME_INDEX_HOOK = function(orig, self, key)
+        if self == mouse and running and Config.SilentAim and not Shared.parryBusy
+            and S.part and type(key) == "string" and isFiring() then
+            if not (checkCaller and checkCaller()) then
+                local k = string.lower(key)
+                if k == "hit" or k == "target" or k == "unitray" or k == "origin" or k == "x" or k == "y" then
+                    if shouldSilentHit() then
+                        local aimPos = aimPosition(false)
+                        local cam = Workspace.CurrentCamera
+                        local camPos = (cam and cam.CFrame.Position) or aimPos
+                        local rayOrigin = Config.SilentBulletTP and bulletOrigin(camPos, aimPos, S.part) or camPos
+                        local unit = safeUnit(aimPos - rayOrigin)
+
+                        if k == "hit" then
+                            return CFrame.new(aimPos, aimPos + unit)
+                        elseif k == "target" then
+                            return S.part
+                        elseif k == "unitray" then
+                            return Ray.new(rayOrigin, unit)
+                        elseif k == "origin" then
+                            return CFrame.new(rayOrigin, aimPos)
+                        elseif cam then
+                            local sp, onScreen = cam:WorldToScreenPoint(aimPos)
+                            if onScreen then
+                                return (k == "x") and math.floor(sp.X) or math.floor(sp.Y)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return orig(self, key)
+    end
+
+    onCleanup(function()
+        _G.XTIME_NAMECALL_HOOK = nil
+        _G.XTIME_INDEX_HOOK = nil
+    end)
+end
+
+-- Visuals: only an optional highlight on the locked NPC and optional info text. No circles.
+local silentGui = Instance.new("ScreenGui")
+silentGui.Name = "xTimeSilentGui"
+silentGui.IgnoreGuiInset = true
+silentGui.ResetOnSpawn = false
+silentGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+silentGui.DisplayOrder = 45
+mountGui(silentGui)
+onCleanup(function() silentGui:Destroy() end)
+
+local targetInfoLabel = Instance.new("TextLabel")
+targetInfoLabel.Name = "TargetInfo"
+targetInfoLabel.AnchorPoint = Vector2.new(0.5, 0)
+targetInfoLabel.Size = UDim2.fromOffset(240, 64)
+targetInfoLabel.BackgroundTransparency = 1
+targetInfoLabel.Font = Enum.Font.GothamBold
+targetInfoLabel.TextSize = 13
+targetInfoLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+targetInfoLabel.TextStrokeTransparency = 0.25
+targetInfoLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+targetInfoLabel.Visible = false
+targetInfoLabel.Parent = silentGui
+
+local silentHighlight = Instance.new("Highlight")
+silentHighlight.Name = "xTimeSilentHighlight"
+silentHighlight.FillTransparency = 0.65
+silentHighlight.OutlineTransparency = 0
+silentHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+silentHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+silentHighlight.Enabled = false
+silentHighlight.Parent = silentGui
+
+bind(RunService.RenderStepped, function()
+    local model, part = S.model, S.part
+
+    if not Config.SilentAim then
+        targetInfoLabel.Visible = false
+        silentHighlight.Enabled = false
+        silentHighlight.Adornee = nil
+        pushStatus("Target: idle (Silent Aim is OFF)")
+        return
+    end
+
+    if not (model and part and part.Parent) then
+        targetInfoLabel.Visible = false
+        silentHighlight.Enabled = false
+        silentHighlight.Adornee = nil
+        pushStatus("Target: scanning for NPCs...")
+        return
+    end
+
+    if Config.SilentHighlight then
+        if silentHighlight.Adornee ~= model then silentHighlight.Adornee = model end
+        silentHighlight.FillColor = Config.SilentHighlightColor
+        silentHighlight.Enabled = true
+    else
+        silentHighlight.Enabled = false
+        silentHighlight.Adornee = nil
+    end
+
+    local hum = getHumanoid(model)
+    local dist = S.myPos and math.floor((part.Position - S.myPos).Magnitude) or 0
+    local hpStr = hum and string.format("HP: %d/%d", math.floor(hum.Health), math.floor(hum.MaxHealth)) or "HP: -"
+    local hitChance = Config.SilentAlwaysHit and 100 or Config.SilentHitChance
+
+    pushStatus(string.format("Locked: %s (%s) | %s | %d studs | %d%% Hit",
+        model.Name, part.Name, hpStr, dist, hitChance))
+
+    local cam = Workspace.CurrentCamera
+    if Config.SilentShowInfo and cam then
+        local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+        if onScreen and sp.Z > 0 then
+            targetInfoLabel.Position = UDim2.fromOffset(sp.X, sp.Y + 18)
+            targetInfoLabel.Text = string.format("[NPC] %s (%s)\n%s | %d studs", model.Name, part.Name, hpStr, dist)
+            targetInfoLabel.Visible = true
+        else
+            targetInfoLabel.Visible = false
+        end
+    else
+        targetInfoLabel.Visible = false
+    end
+end)
+end
+
+----------------------------------------------------------------------
+-- ===================== BOSS LOCK / ORBIT ===========================
+----------------------------------------------------------------------
+local setTargetLabel
+
+do
+local bossTarget
+local orbitAngle = 0
+local lastBossText = ""
+
+local function setBossText(text)
+    if text ~= lastBossText then
+        lastBossText = text
+        if setTargetLabel then setTargetLabel(text) end
+    end
 end
 
 task.spawn(function()
@@ -546,23 +1382,30 @@ task.spawn(function()
         if Config.BossLock or Config.BossOrbit then
             local character = lp.Character
             local root = character and getRoot(character)
+            bossTarget = nil
             if root then
-                bossTarget = scanForBoss(Workspace, root.Position, nil, 500, 0)
+                local bestDistance = 500
+                for _, model in ipairs(getNPCs()) do
+                    local humanoid = getHumanoid(model)
+                    local targetRoot = model.Parent and getRoot(model)
+                    if humanoid and humanoid.Health > 0 and targetRoot then
+                        local distance = (targetRoot.Position - root.Position).Magnitude
+                        if distance < bestDistance then
+                            bossTarget, bestDistance = model, distance
+                        end
+                    end
+                end
             end
-            if setTargetLabel then
-                setTargetLabel(bossTarget and ("Target: " .. bossTarget.Name) or "Target: none within 500 studs")
-            end
+            setBossText(bossTarget and ("Target: " .. bossTarget.Name) or "Target: none within 500 studs")
         else
             bossTarget = nil
-            if setTargetLabel then
-                setTargetLabel("Target: idle (Boss Lock and Orbit are off)")
-            end
+            setBossText("Target: idle (Boss Lock and Orbit are off)")
         end
     end
 end)
 
 bind(RunService.RenderStepped, function(delta)
-    if not (Config.BossLock or Config.BossOrbit) or not bossTarget then return end
+    if not (Config.BossLock or Config.BossOrbit) or not bossTarget or not bossTarget.Parent then return end
 
     local character = lp.Character
     local root = character and getRoot(character)
@@ -574,7 +1417,6 @@ bind(RunService.RenderStepped, function(delta)
     if Config.BossOrbit then
         orbitAngle = (orbitAngle + Config.OrbitSpeed * 0.2 * delta * 30) % (math.pi * 2)
 
-        -- With Floating Ground on, keep our current height so we stay on the platform
         local y = (Config.FloatEnabled and Shared.platformLocked) and root.Position.Y or targetPosition.Y
 
         local position = Vector3.new(
@@ -590,6 +1432,7 @@ bind(RunService.RenderStepped, function(delta)
         root.CFrame = root.CFrame:Lerp(goal, 0.4)
     end
 end)
+end
 
 ----------------------------------------------------------------------
 -- ===================== TP WALK =====================================
@@ -607,6 +1450,10 @@ end)
 ----------------------------------------------------------------------
 -- ===================== FLOATING GROUND =============================
 ----------------------------------------------------------------------
+local setFloatEnabled
+local setFloatHeight
+
+do
 local CAP_SIZE = 6
 local CAP_THICKNESS = 1
 local POLE_SIZE = 2
@@ -618,6 +1465,7 @@ local floatBaseY = 0
 local floatGroundY = 0
 local floatDiedConn
 local floatHeartbeat
+local floatApplied = false
 
 local function destroyFloatParts()
     if capPart then capPart:Destroy() capPart = nil end
@@ -669,7 +1517,7 @@ local function getGroundY()
     params.FilterDescendantsInstances = filter
     params.IgnoreWater = true
 
-    local result = Workspace:Raycast(floatHrp.Position, Vector3.new(0, -1000, 0), params)
+    local result = safeRaycast(floatHrp.Position, Vector3.new(0, -1000, 0), params)
     return result and result.Position.Y or nil
 end
 
@@ -773,8 +1621,11 @@ end)
 
 if lp.Character then task.spawn(onFloatCharacter, lp.Character) end
 
-local function setFloatEnabled(on)
+setFloatEnabled = function(on)
+    on = on and true or false
     Config.FloatEnabled = on
+    if floatApplied == on then return end -- already applied (the toggle callback can call this twice)
+    floatApplied = on
     if on then
         lockPlatformFromCurrent()
         task.defer(placeOnPlatform, true)
@@ -783,12 +1634,13 @@ local function setFloatEnabled(on)
     end
 end
 
-local function setFloatHeight(value)
+setFloatHeight = function(value)
     Config.FloatHeight = value
     if Config.FloatEnabled and Shared.platformLocked then
         Shared.platformY = floatBaseY + value
         placeOnPlatform(true)
     end
+end
 end
 
 ----------------------------------------------------------------------
@@ -796,7 +1648,8 @@ end
 ----------------------------------------------------------------------
 local fireTouch = firetouchinterest
 
--- Visualizer
+do
+-- Visualizer (off by default)
 local visualizerPart
 local sectorParts = {}
 
@@ -838,9 +1691,9 @@ local function updateVisualizer()
 
     local parent = Workspace.CurrentCamera or Workspace
     local reach = Config.ReachDistance
-    local drawReach = math.min(reach, 1000) -- Roblox parts are limited to 2048 studs per side
+    local drawReach = math.min(reach, 1000)
     local transparency = Config.ReachVisualizerTransparency
-    local danger = Config.ReachAggressive or Config.ReachInstaKill or Config.ReachTouchKill
+    local danger = Config.ReachAggressive
     local color = danger and Color3.fromRGB(248, 113, 113) or Color3.fromRGB(56, 189, 248)
 
     if Config.ReachShape == "Sector" and not Config.ReachAggressive then
@@ -922,7 +1775,7 @@ local function isWallBetween(from, to, ignoreModel)
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = filter
 
-    local result = Workspace:Raycast(from, to - from, params)
+    local result = safeRaycast(from, to - from, params)
     if result then
         local hit = result.Instance
         return hit.CanCollide and hit.Anchored
@@ -1000,144 +1853,14 @@ bind(RunService.Heartbeat, function()
     local maxRange = Config.ReachDistance * 2 + 20
 
     for _, model in ipairs(getNPCs()) do
-        local rootPart = model:FindFirstChild("HumanoidRootPart")
+        local rootPart = getRoot(model)
         if rootPart and (rootPart.Position - myRoot.Position).Magnitude <= maxRange then
             recordBacktrack(model, rootPart, now)
         end
     end
 end)
 
--- Touch kill
-local killCooldowns = setmetatable({}, { __mode = "k" })
-local remoteCooldowns = setmetatable({}, { __mode = "k" })
-
-local function killNPCTouch(model, part)
-    if not model or not model.Parent then return end
-
-    local now = os.clock()
-    if now - (killCooldowns[model] or 0) < Config.PerfKillThrottle then return end
-    killCooldowns[model] = now
-
-    local humanoid = getHumanoid(model)
-
-    if humanoid and humanoid.Health > 0 then
-        pcall(function()
-            humanoid.Health = 0
-            humanoid:TakeDamage(999999999)
-        end)
-        if humanoid.Health <= 0 then return end
-    end
-
-    if now - (remoteCooldowns[model] or 0) >= Config.PerfRemoteCooldown then
-        remoteCooldowns[model] = now
-        pcall(function()
-            for _, object in ipairs(model:GetDescendants()) do
-                if object:IsA("RemoteEvent") then
-                    local name = object.Name:lower()
-                    if name:find("damage") or name:find("hit") or name:find("attack") then
-                        object:FireServer(part, 999999999)
-                    end
-                end
-            end
-        end)
-    end
-
-    humanoid = getHumanoid(model)
-    if humanoid and humanoid.Health > 0 then
-        pcall(function()
-            for _, object in ipairs(model:GetDescendants()) do
-                if object:IsA("BasePart") then object:BreakJoints() end
-            end
-        end)
-
-        local tool = lp.Character and lp.Character:FindFirstChildOfClass("Tool")
-        local handle = tool and (tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart"))
-        if handle and fireTouch then
-            pcall(function()
-                for _, object in ipairs(model:GetChildren()) do
-                    if object:IsA("BasePart") then
-                        fireTouch(handle, object, 0)
-                        fireTouch(handle, object, 1)
-                    end
-                end
-            end)
-        end
-    end
-end
-
-local hookedHandles = setmetatable({}, { __mode = "k" })
-
-local function hookTouchPart(part)
-    if not part:IsA("BasePart") or hookedHandles[part] then return end
-    hookedHandles[part] = true
-
-    bind(part.Touched, function(hit)
-        if not (Config.ReachTouchKill and Config.ReachEnabled) then return end
-
-        local model = hit:FindFirstAncestorOfClass("Model")
-        if not model or not npcSet[model] or isPlayerCharacter(model) then return end
-
-        local character = lp.Character
-        local root = character and character:FindFirstChild("HumanoidRootPart")
-        local npcRoot = getRoot(model)
-        if not (root and npcRoot) then return end
-
-        if (root.Position - npcRoot.Position).Magnitude <= Config.ReachTouchRange + Config.ReachDistance then
-            killNPCTouch(model, hit)
-        end
-    end)
-end
-
-local function hookTouchTool(tool)
-    if not tool:IsA("Tool") then return end
-    local handle = tool:FindFirstChild("Handle")
-    if handle then hookTouchPart(handle) end
-    bind(tool.ChildAdded, function(child)
-        if child.Name == "Handle" then hookTouchPart(child) end
-    end)
-end
-
-task.spawn(function()
-    while running do
-        task.wait(0.1)
-
-        if Config.ReachTouchKill and Config.ReachEnabled and not Shared.parryBusy then
-            local character = lp.Character
-            local root = character and character:FindFirstChild("HumanoidRootPart")
-            local tool = character and character:FindFirstChildOfClass("Tool")
-            local handle = tool and (tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart"))
-
-            if root and handle then
-                local range = Config.ReachTouchRange + Config.ReachDistance
-                local inRange = {}
-
-                for _, npc in ipairs(getNPCs()) do
-                    local npcRoot = npc.Parent and getRoot(npc)
-                    if npcRoot then
-                        local d = math.min(
-                            (handle.Position - npcRoot.Position).Magnitude,
-                            (root.Position - npcRoot.Position).Magnitude
-                        )
-                        if d <= range then
-                            inRange[#inRange + 1] = { npc = npc, root = npcRoot, dist = d }
-                        end
-                    end
-                end
-
-                if #inRange > 1 then
-                    table.sort(inRange, function(a, b) return a.dist < b.dist end)
-                end
-
-                for i = 1, math.min(#inRange, Config.PerfMaxTargets) do
-                    killNPCTouch(inRange[i].npc, inRange[i].root)
-                end
-            end
-        end
-    end
-end)
-
--- Tool / swing tracking
-local isSwinging = false
+-- Weapon handle restore
 local originalHandle = setmetatable({}, { __mode = "k" })
 local cooldowns = setmetatable({}, { __mode = "k" })
 
@@ -1152,35 +1875,13 @@ local function restoreHandle(handle)
     originalHandle[handle] = nil
 end
 
-local function hookReachTool(tool)
-    if not tool:IsA("Tool") then return end
-
-    hookTouchTool(tool)
-
-    bind(tool.Equipped, function() isSwinging = false end)
-    bind(tool.Activated, function()
-        isSwinging = true
-        Shared.lastActivated = os.clock()
-    end)
-    bind(tool.Deactivated, function() isSwinging = false end)
-    bind(tool.Unequipped, function()
-        isSwinging = false
-        local handle = tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart")
-        if handle then restoreHandle(handle) end
-    end)
+Shared.restoreHandleFor = function(tool)
+    local handle = tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart")
+    if handle then restoreHandle(handle) end
 end
-
-local function hookReachCharacter(character)
-    for _, child in ipairs(character:GetChildren()) do
-        hookReachTool(child)
-    end
-    bind(character.ChildAdded, hookReachTool)
-end
-
-bind(lp.CharacterAdded, hookReachCharacter)
-if lp.Character then hookReachCharacter(lp.Character) end
 
 onCleanup(function()
+    Shared.restoreHandleFor = nil
     for handle in pairs(originalHandle) do
         restoreHandle(handle)
     end
@@ -1193,41 +1894,6 @@ local COMBAT = {
     Extreme  = { fixedDelay = 0,   multihit = 25 },
     Deadly   = { fixedDelay = 0,   multihit = 40 },
 }
-
-local function instaKillTarget(model, handle, tool, character)
-    local now = os.clock()
-    if now - (cooldowns[model] or 0) < Config.ReachInstaKillRate then return end
-    cooldowns[model] = now
-
-    local parts, seen = {}, {}
-    local function add(part)
-        if part and part:IsA("BasePart") and not seen[part] then
-            seen[part] = true
-            parts[#parts + 1] = part
-        end
-    end
-
-    add(model:FindFirstChild("HumanoidRootPart"))
-    add(model:FindFirstChild("UpperTorso"))
-    add(model:FindFirstChild("Torso"))
-    add(model:FindFirstChild("Head"))
-    for _, child in ipairs(model:GetChildren()) do
-        if #parts >= Config.ReachInstaKillParts then break end
-        add(child)
-    end
-
-    for i = 1, math.min(#parts, Config.ReachInstaKillParts) do
-        local part = parts[i]
-        pcall(function()
-            fireTouch(handle, part, 0)
-            fireTouch(handle, part, 1)
-        end)
-    end
-
-    pcall(function()
-        if tool.Parent == character then tool:Activate() end
-    end)
-end
 
 local function normalHit(model, targetRoot, handle)
     local profile = COMBAT[Config.ReachProfile] or COMBAT.Standard
@@ -1251,7 +1917,7 @@ local function normalHit(model, targetRoot, handle)
     else
         bodyParts[1] = targetRoot
         local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
-        if torso then bodyParts[#bodyParts + 1] = torso end
+        if torso and torso ~= targetRoot then bodyParts[#bodyParts + 1] = torso end
         if Config.ReachProfile == "Deadly" then
             local head = model:FindFirstChild("Head")
             if head then bodyParts[#bodyParts + 1] = head end
@@ -1295,9 +1961,8 @@ local function performReach()
         restoreHandle(handle)
     end
 
-    -- "Swinging" = a recent activation, or the button is held (manual play only)
-    local swinging = (os.clock() - Shared.lastActivated < 0.35) or (isSwinging and not Config.AutoClick)
-    if not (swinging or Config.ReachAlwaysActive or Config.ReachInstaKill) then return end
+    local swinging = (os.clock() - Shared.lastActivated < 0.35) or (Shared.swinging and not Config.AutoClick)
+    if not (swinging or Config.ReachAlwaysActive) then return end
 
     local ping = getPing()
     local origin = root.Position
@@ -1307,7 +1972,7 @@ local function performReach()
     local candidates = {}
     local prefilter = Config.ReachDistance * 2 + Config.ReachRandomStrength + 10
     for _, model in ipairs(getNPCs()) do
-        local targetRoot = model:FindFirstChild("HumanoidRootPart")
+        local targetRoot = getRoot(model)
         if targetRoot then
             local dist = (origin - targetRoot.Position).Magnitude
             if dist <= prefilter then
@@ -1354,17 +2019,14 @@ local function performReach()
 
             if hit then
                 processed = processed + 1
-                if Config.ReachInstaKill then
-                    instaKillTarget(model, handle, tool, character)
-                else
-                    normalHit(model, targetRoot, handle)
-                end
+                normalHit(model, targetRoot, handle)
             end
         end
     end
 end
 
 bind(RunService.Heartbeat, performReach)
+end
 
 ----------------------------------------------------------------------
 -- ===================== AUTO CLICKER ================================
@@ -1406,6 +2068,7 @@ end)
 ----------------------------------------------------------------------
 -- ===================== NPC ESP =====================================
 ----------------------------------------------------------------------
+do
 local espFolder = Instance.new("Folder")
 espFolder.Name = "xTimeESP"
 mountGui(espFolder)
@@ -1511,10 +2174,14 @@ task.spawn(function()
         end
     end
 end)
+end
 
 ----------------------------------------------------------------------
 -- ===================== NAME CHANGER ================================
 ----------------------------------------------------------------------
+local restoreIdentity
+
+do
 local originalText = setmetatable({}, { __mode = "k" })
 
 local function plainReplace(text, find, replacement)
@@ -1549,7 +2216,9 @@ local function applyIdentityTo(object)
 end
 
 local function isOwnGui(object)
-    if object:FindFirstAncestor("xTimeESP") or object:FindFirstAncestor("xTimeButtons") then
+    if object:FindFirstAncestor("xTimeESP")
+        or object:FindFirstAncestor("xTimeButtons")
+        or object:FindFirstAncestor("xTimeSilentGui") then
         return true
     end
     local screenGui = object:FindFirstAncestorWhichIsA("ScreenGui")
@@ -1577,12 +2246,13 @@ task.spawn(function()
     end
 end)
 
-local function restoreIdentity()
+restoreIdentity = function()
     Config.IdentityApplied = false
     for object, text in pairs(originalText) do
         if object.Parent then object.Text = text end
     end
     table.clear(originalText)
+end
 end
 
 ----------------------------------------------------------------------
@@ -1591,13 +2261,13 @@ end
 local ACCENT = Color3.fromHex("#38bdf8")
 local ACCENT2 = Color3.fromHex("#818cf8")
 
-local UI = {}                  -- element registry (key -> Wind-UI element)
+local UI = {}
 local refreshButtons = function() end
 local refreshHome = function() end
 
--- Features that have a master switch, a hotkey and an on-screen button
 local FEATURES = {
     { key = "AutoParry",    label = "Auto Parry" },
+    { key = "SilentAim",    label = "Silent Aim NPC" },
     { key = "ReachEnabled", label = "NPC Reach" },
     { key = "AutoClick",    label = "Auto Clicker" },
     { key = "TPWalk",       label = "TP Walk" },
@@ -1748,7 +2418,7 @@ pcall(function()
 end)
 
 pcall(function()
-    Window:Tag({ Title = "v4.0", Color = Color3.fromHex("#0ea5e9") })
+    Window:Tag({ Title = "v4.4 OP", Color = Color3.fromHex("#0ea5e9") })
 end)
 
 pcall(function()
@@ -1771,6 +2441,7 @@ local SystemGroup   = Window:Section({ Title = "System", Opened = true })
 ----------------------------------------------------------------------
 local HomeTab = MainGroup:Tab({ Title = "Home", Icon = "home" })
 
+do
 local HomeStatusSection = group(HomeTab, "Status", "activity")
 local HomeStatus = HomeStatusSection:Paragraph({ Title = "Features", Desc = "-" })
 
@@ -1789,22 +2460,28 @@ HomeHelp:Paragraph({
 })
 HomeHelp:Paragraph({
     Title = "2. Hotkeys (PC)",
-    Desc = "L = show/hide this menu\nF = Auto Parry\nJ = NPC Reach\nB = Auto Clicker\nV = TP Walk\nN = Floating Ground\nH = NPC ESP\nEvery hotkey can be changed inside its tab.",
+    Desc = "L = show/hide this menu\nF = Auto Parry\nG = Silent Aim NPC\nJ = NPC Reach\nB = Auto Clicker\nV = TP Walk\nN = Floating Ground\nH = NPC ESP\nEvery hotkey can be changed inside its tab.",
 })
 HomeHelp:Paragraph({
     Title = "3. Mobile",
     Desc = "Tap the floating \"xTime\" button to open or close the menu. Turn on On-Screen Buttons in System > Settings to get quick ON/OFF buttons you can drag anywhere.",
 })
+HomeHelp:Paragraph({
+    Title = "4. Silent Aim NPC",
+    Desc = "Just turn it ON. Hold a weapon and attack as normal: shots are redirected to the best NPC around you (360 degrees, no circle).",
+})
 
 local HomeAbout = group(HomeTab, "About this script", "layers")
 HomeAbout:Paragraph({
-    Title = "A combined and slightly improved script",
-    Desc = "xTime sdbf puts several separate scripts together in one menu: Auto Parry, NPC Reach, Boss Lock/Orbit and Floating Ground. It adds an Auto Clicker, TP Walk, NPC ESP and on-screen buttons for mobile. The original code was also tidied up a little: faster NPC detection, fewer bugs, and every feature shares one settings system and one Unload button.",
+    Title = "xTime OP",
+    Desc = "Auto Parry, Silent Aim NPC, NPC Reach, Boss Lock/Orbit, Floating Ground, Auto Clicker, TP Walk and NPC ESP in one menu with PC hotkeys and mobile on-screen buttons.",
 })
+end
 
 ----------------------------------------------------------------------
 -- TAB: Auto Parry
 ----------------------------------------------------------------------
+do
 local ParryTab = CombatGroup:Tab({ Title = "Auto Parry", Icon = "shield-check" })
 
 local ParryMain = group(ParryTab, "Auto Parry", "shield")
@@ -1825,7 +2502,7 @@ ParryPresets:Button({
         setUI("Delay", 0)
         setUI("Humanize", false)
         setUI("PingComp", true)
-        setUI("Cooldown", 200)
+        setUI("Cooldown", 0)
         setUI("Settle", 25)
         notify("Preset", "Perfect applied", 2, "zap")
     end,
@@ -1873,10 +2550,110 @@ task.spawn(function()
         task.wait(1)
     end
 end)
+end
+
+----------------------------------------------------------------------
+-- TAB: Silent Aim NPC
+----------------------------------------------------------------------
+do
+local SilentTab = CombatGroup:Tab({ Title = "Silent Aim NPC", Icon = "target" })
+
+if typeof(hookmetamethod) ~= "function" then
+    SilentTab:Paragraph({
+        Title = "Your executor does not support hookmetamethod",
+        Desc = "Silent Aim NPC requires hookmetamethod and getnamecallmethod to redirect shots.",
+    })
+end
+
+local SilentMain = group(SilentTab, "Silent Aim NPC", "target")
+addToggle(SilentMain, "SilentAim", "Enable Silent Aim NPC",
+    "Just turn it ON. Hold a weapon and attack: shots go to the best NPC around you (360 degrees, no circle). Players are never targeted.")
+addHotkey(SilentMain, "SilentKey", "Hotkey: Silent Aim NPC", "G", "SilentAim")
+
+local SilentStatusSection = group(SilentTab, "Live Target Status", "activity")
+local SilentStatusPara = SilentStatusSection:Paragraph({
+    Title = "Target: idle (Silent Aim is OFF)",
+    Desc = "Only NPCs / Bosses / Mobs are targeted.",
+})
+setSilentStatusLabel = function(text)
+    pcall(function() SilentStatusPara:SetTitle(text) end)
+end
+
+local SilentOptions = group(SilentTab, "Options", "sliders-horizontal", false)
+addToggle(SilentOptions, "SilentAlwaysHit", "Guaranteed hit",
+    "Every shot is redirected (ignores Hit chance).")
+addToggle(SilentOptions, "SilentBulletTP", "Bullet Teleport (wallbang)",
+    "Moves the bullet/ray start right in front of the NPC so shots hit through walls and cover.")
+addSlider(SilentOptions, "SilentHitChance", "Hit chance (%)", "Only used when Guaranteed hit is OFF.", 1, 100, 1)
+addDropdown(SilentOptions, "SilentAimPart", "Target body part",
+    "Nearest picks the body part closest to your crosshair.",
+    { "Head", "HumanoidRootPart", "Torso", "Nearest", "Both", "Random" })
+addDropdown(SilentOptions, "SilentPriority", "Target priority",
+    "Crosshair = the NPC you are looking at most. Distance = closest to you. LowestHP = weakest NPC first.",
+    { "Crosshair", "Distance", "LowestHP" }, function()
+        if resetSilentTarget then resetSilentTarget() end
+    end)
+addToggle(SilentOptions, "SilentSticky", "Sticky Aim (lock target)",
+    "Keeps aiming at the current NPC until it dies or leaves range.")
+addToggle(SilentOptions, "SilentWallCheck", "Wall check (visibility)",
+    "Only targets visible NPCs. Ignored while Bullet Teleport is ON.")
+addToggle(SilentOptions, "SilentDeadCheck", "Ignore dead NPCs", "Skips NPCs with 0 HP or K.O state.")
+addToggle(SilentOptions, "SilentDistanceLimit", "Enable distance limit", "Ignores NPCs beyond Max aim distance.")
+addSlider(SilentOptions, "SilentMaxDistance", "Max aim distance (studs)", nil, 50, 3000, 10)
+addToggle(SilentOptions, "SilentAutoPrediction", "Auto ping prediction",
+    "Leads moving NPCs based on your live ping (remote shots only).")
+addSlider(SilentOptions, "SilentPrediction", "Prediction factor", "Movement lead multiplier for moving NPCs.", 0, 0.5, 0.005)
+SilentOptions:Button({
+    Title = "Reset to recommended",
+    Desc = "Back to the settings that work in most games.",
+    Callback = function()
+        setUI("SilentAlwaysHit", true)
+        setUI("SilentBulletTP", true)
+        setUI("SilentHitChance", 100)
+        setUI("SilentAimPart", "Head")
+        setUI("SilentPriority", "Crosshair")
+        setUI("SilentSticky", true)
+        setUI("SilentWallCheck", false)
+        setUI("SilentDeadCheck", true)
+        setUI("SilentDistanceLimit", true)
+        setUI("SilentMaxDistance", 1000)
+        setUI("SilentAutoPrediction", true)
+        setUI("SilentPrediction", 0.145)
+        if resetSilentTarget then resetSilentTarget() end
+        notify("Silent Aim NPC", "Recommended settings applied", 2, "zap")
+    end,
+})
+SilentOptions:Button({
+    Title = "Rescan NPCs",
+    Desc = "Force-refreshes the NPC cache if an NPC is not detected.",
+    Callback = function()
+        if resetSilentTarget then resetSilentTarget() end
+        table.clear(npcSet)
+        npcListDirty = true
+        task.spawn(scanNPCs)
+        notify("Silent Aim NPC", "Rescanning NPCs...", 2, "refresh-cw")
+    end,
+})
+
+local SilentVisual = group(SilentTab, "Visuals (optional)", "eye", false)
+addToggle(SilentVisual, "SilentHighlight", "Highlight locked NPC", "Glows the currently targeted NPC.")
+pcall(function()
+    UI.SilentHighlightColor = SilentVisual:Colorpicker({
+        Title = "Target highlight color",
+        Default = Config.SilentHighlightColor,
+        Callback = function(color)
+            Config.SilentHighlightColor = color
+        end,
+    })
+end)
+addToggle(SilentVisual, "SilentShowInfo", "Show target info text",
+    "Shows NPC name, body part, HP and distance under the locked target.")
+end
 
 ----------------------------------------------------------------------
 -- TAB: NPC Reach
 ----------------------------------------------------------------------
+do
 local ReachTab = CombatGroup:Tab({ Title = "NPC Reach", Icon = "crosshair" })
 
 if not fireTouch then
@@ -1929,28 +2706,15 @@ addToggle(ReachAdv, "ReachWallCheck", "Wall check", "Does not hit through walls.
 addToggle(ReachAdv, "ReachRandom", "Randomize distance", "Adds a small random change to the reach distance.")
 addSlider(ReachAdv, "ReachRandomStrength", "Randomize amount", nil, 0.1, 10, 0.1)
 
-local ReachKill = group(ReachTab, "Kill modes (risky)", "skull", false)
-addToggle(ReachKill, "ReachInstaKill", "Instakill",
-    "Touches many NPC body parts at once with your weapon.", function(state)
-        if state then notify("NPC Reach", "Instakill is ON. This is easier for games to detect.", 3, "alert-triangle") end
-    end)
-addSlider(ReachKill, "ReachInstaKillParts", "Body parts touched", nil, 1, 50, 1)
-addSlider(ReachKill, "ReachInstaKillRate", "Time between attempts (s)", nil, 0, 0.5, 0.01)
-addToggle(ReachKill, "ReachTouchKill", "Touch Kill",
-    "Touching an NPC with your weapon tries to kill it instantly.", function(state)
-        if state then notify("NPC Reach", "Touch Kill is ON. This is easier for games to detect.", 3, "alert-triangle") end
-    end)
-addSlider(ReachKill, "ReachTouchRange", "Touch Kill extra range (studs)", nil, 1, 50, 1)
-
 local ReachVisual = group(ReachTab, "Reach display", "eye", false)
-addToggle(ReachVisual, "ReachShowVisualizer", "Show reach area", "Draws the hit area around you. Turns red in risky modes.")
+addToggle(ReachVisual, "ReachShowVisualizer", "Show reach area", "Draws the hit area around you (off by default). Turns red in aggressive mode.")
 addSlider(ReachVisual, "ReachVisualizerTransparency", "Area transparency", nil, 0, 1, 0.05)
 
 local PERF_PRESETS = {
-    Quality     = { PerfMaxTargets = 30, PerfKillThrottle = 0.05, PerfRemoteCooldown = 0.1 },
-    Balanced    = { PerfMaxTargets = 6,  PerfKillThrottle = 0.15, PerfRemoteCooldown = 0.5 },
-    Performance = { PerfMaxTargets = 3,  PerfKillThrottle = 0.25, PerfRemoteCooldown = 1.0 },
-    Extreme     = { PerfMaxTargets = 1,  PerfKillThrottle = 0.4,  PerfRemoteCooldown = 2.0 },
+    Quality     = { PerfMaxTargets = 30 },
+    Balanced    = { PerfMaxTargets = 6  },
+    Performance = { PerfMaxTargets = 3  },
+    Extreme     = { PerfMaxTargets = 1  },
 }
 
 local ReachPerf = group(ReachTab, "Performance (anti-lag)", "gauge", false)
@@ -1965,12 +2729,12 @@ addDropdown(ReachPerf, "PerfMode", "Performance mode",
         end
     end)
 addSlider(ReachPerf, "PerfMaxTargets", "NPCs handled per frame", nil, 1, 30, 1)
-addSlider(ReachPerf, "PerfKillThrottle", "Kill cooldown (s)", nil, 0, 1, 0.01)
-addSlider(ReachPerf, "PerfRemoteCooldown", "Remote cooldown (s)", nil, 0, 3, 0.1)
+end
 
 ----------------------------------------------------------------------
 -- TAB: Boss
 ----------------------------------------------------------------------
+do
 local BossTab = CombatGroup:Tab({ Title = "Boss", Icon = "skull" })
 
 local BossMain = group(BossTab, "Boss helpers", "target")
@@ -1988,10 +2752,12 @@ local BossTargetLabel = BossTargetSection:Paragraph({
 setTargetLabel = function(text)
     pcall(function() BossTargetLabel:SetTitle(text) end)
 end
+end
 
 ----------------------------------------------------------------------
 -- TAB: TP Walk
 ----------------------------------------------------------------------
+do
 local TPTab = MovementGroup:Tab({ Title = "TP Walk", Icon = "footprints" })
 
 local TPMain = group(TPTab, "TP Walk", "footprints")
@@ -2000,10 +2766,12 @@ addToggle(TPMain, "TPWalk", "Enable TP Walk",
 addHotkey(TPMain, "TPKey", "Hotkey: TP Walk", "V", "TPWalk")
 addSlider(TPMain, "TPWalkSpeed", "Extra speed (studs per second)",
     "Added on top of your normal walk speed. Start low (20-40) if the game is strict.", 1, 300, 1)
+end
 
 ----------------------------------------------------------------------
 -- TAB: Floating Ground
 ----------------------------------------------------------------------
+do
 local FloatTab = MovementGroup:Tab({ Title = "Floating Ground", Icon = "arrow-up-from-line" })
 
 local FloatMain = group(FloatTab, "Floating Ground", "layers")
@@ -2029,10 +2797,12 @@ FloatMain:Button({
         setFloatHeight(value)
     end,
 })
+end
 
 ----------------------------------------------------------------------
 -- TAB: NPC ESP
 ----------------------------------------------------------------------
+do
 local ESPTab = VisualGroup:Tab({ Title = "NPC ESP", Icon = "eye" })
 
 local ESPMain = group(ESPTab, "NPC ESP", "eye")
@@ -2056,10 +2826,15 @@ pcall(function()
         end,
     })
 end)
+end
 
 ----------------------------------------------------------------------
 -- On-screen quick buttons (mobile friendly)
 ----------------------------------------------------------------------
+local PANEL_DEFAULT_POS = UDim2.new(1, -124, 0.5, -120)
+local panel
+
+do
 local buttonGui = Instance.new("ScreenGui")
 buttonGui.Name = "xTimeButtons"
 buttonGui.ResetOnSpawn = false
@@ -2068,9 +2843,7 @@ buttonGui.DisplayOrder = 50
 mountGui(buttonGui)
 onCleanup(function() buttonGui:Destroy() end)
 
-local PANEL_DEFAULT_POS = UDim2.new(1, -124, 0.5, -120)
-
-local panel = Instance.new("Frame")
+panel = Instance.new("Frame")
 panel.Name = "Panel"
 panel.Size = UDim2.fromOffset(112, 0)
 panel.AutomaticSize = Enum.AutomaticSize.Y
@@ -2152,6 +2925,7 @@ local quickButtons = {}
 
 local SHORT_LABEL = {
     AutoParry = "Parry",
+    SilentAim = "Silent",
     ReachEnabled = "Reach",
     AutoClick = "Clicker",
     TPWalk = "TP Walk",
@@ -2215,10 +2989,12 @@ end
 
 refreshButtons()
 refreshHome()
+end
 
 ----------------------------------------------------------------------
 -- TAB: Settings
 ----------------------------------------------------------------------
+do
 local SettingsTab = SystemGroup:Tab({ Title = "Settings", Icon = "settings" })
 
 local ButtonSection = group(SettingsTab, "On-Screen Buttons", "smartphone")
@@ -2344,15 +3120,16 @@ ConfigSection:Button({
 
 local UnloadSection = group(SettingsTab, "Unload", "power")
 UnloadSection:Button({
-    Title = "Unload xTime sdbf",
-    Desc = "Turns everything off and removes the menu, platform, ESP and buttons.",
+    Title = "Unload xTime OP",
+    Desc = "Turns everything off and removes the menu, Silent Aim hooks, platform, ESP and buttons.",
     Callback = function()
         cleanup()
     end,
 })
+end
 
 ----------------------------------------------------------------------
 -- Finish
 ----------------------------------------------------------------------
 pcall(function() HomeTab:Select() end)
-notify("xTime sdbf", "Loaded! Press L or tap the xTime button to open the menu.", 5, "check")
+notify("xTime OP", "Loaded! Press L or tap the xTime button to open the menu.", 5, "check")
