@@ -39,13 +39,18 @@ local DEFAULTS = {
     -- Auto Parry
     AutoParry = false,
     ParryMode = "Ivory > Azure", -- "Ivory > Azure" | "Azure only"
+    TuneStep = 5,
     Delay = 0,
     Humanize = false,
     HumanizeMin = 90,
     HumanizeMax = 180,
     PingComp = true,
-    Cooldown = 250,
-    Settle = 25,
+    Cooldown = 150,
+    Settle = 15,
+    IvoryGap = 10,
+    ComboParry = true,
+    ReturnWeapon = false,
+    ReturnDelay = 600,
     AzureAutoE = true,
 
     -- Silent Aim NPC (works out of the box, 360 degrees, no FOV)
@@ -128,6 +133,9 @@ for key, value in pairs(DEFAULTS) do
 end
 if Config.ShowButtons == nil then
     Config.ShowButtons = UserInputService.TouchEnabled
+end
+if Config.ParryMode ~= "Ivory > Azure" and Config.ParryMode ~= "Azure only" then
+    Config.ParryMode = "Ivory > Azure"
 end
 
 -- Never start with these switched on
@@ -356,19 +364,75 @@ end)
 ----------------------------------------------------------------------
 -- ===================== AUTO PARRY ==================================
 ----------------------------------------------------------------------
-local telemetry = { parries = 0, latency = nil, ping = 0 }
+local telemetry = { parries = 0, chains = 0, latency = nil, fullSwap = nil, ping = 0, smoothPing = 0 }
 local refreshStatus
+local samplePing
+local forceTestParry
 
 do
 local TRIGGER_ID = "214269134"
 local TOOL_IVORY = "Ivory Periastron"
 local TOOL_AZURE = "Azure Periastron"
-local TORSO_NAMES = { Torso = true, UpperTorso = true }
+
+local avgFrame = 1 / 60
+bind(RunService.Heartbeat, function(dt)
+    avgFrame = avgFrame * 0.85 + math.clamp(dt, 1 / 500, 1 / 20) * 0.15
+end)
+
+local function waitUntil(target)
+    while running do
+        local remaining = target - os.clock()
+        if remaining <= avgFrame * 0.5 then
+            return
+        end
+        RunService.Heartbeat:Wait()
+    end
+end
+
+samplePing = function()
+    local raw = math.clamp(getPing(), 0, 1000)
+    telemetry.ping = raw
+    telemetry.smoothPing = telemetry.smoothPing > 0 and (telemetry.smoothPing * 0.7 + raw * 0.3) or raw
+    return raw
+end
+
+local cachedIvory, cachedAzure
+local backpackConnections = {}
+
+local function trackTool(inst)
+    if not inst or not inst:IsA("Tool") then return end
+    if inst.Name == TOOL_IVORY then
+        cachedIvory = inst
+    elseif inst.Name == TOOL_AZURE then
+        cachedAzure = inst
+    end
+end
+
+local function refreshToolCache()
+    local character = lp.Character
+    local backpack = lp:FindFirstChildOfClass("Backpack")
+    cachedIvory = (character and character:FindFirstChild(TOOL_IVORY))
+        or (backpack and backpack:FindFirstChild(TOOL_IVORY))
+    cachedAzure = (character and character:FindFirstChild(TOOL_AZURE))
+        or (backpack and backpack:FindFirstChild(TOOL_AZURE))
+end
 
 local function findTool(name)
     local character = lp.Character
     local backpack = lp:FindFirstChildOfClass("Backpack")
-    return (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name))
+    local cached = (name == TOOL_IVORY and cachedIvory) or (name == TOOL_AZURE and cachedAzure)
+    if cached and cached.Name == name and (cached.Parent == character or cached.Parent == backpack) then
+        return cached
+    end
+
+    local found = (character and character:FindFirstChild(name))
+        or (backpack and backpack:FindFirstChild(name))
+    if name == TOOL_IVORY then
+        cachedIvory = found
+    elseif name == TOOL_AZURE then
+        cachedAzure = found
+    end
+    return found
 end
 
 local function equip(name)
@@ -380,17 +444,70 @@ local function equip(name)
     return tool
 end
 
-local function waitEquipped(tool, timeout)
-    local character = lp.Character
-    local startedAt = os.clock()
-    while running and tool.Parent ~= character and os.clock() - startedAt < (timeout or 0.3) do
-        RunService.Heartbeat:Wait()
+local function waitToolParent(tool, character, wantEquipped, timeout)
+    if not tool or not character then
+        return not wantEquipped
     end
-    return tool.Parent == character
+
+    local function matches()
+        if wantEquipped then
+            return tool.Parent == character
+        end
+        return tool.Parent ~= character
+    end
+
+    if matches() then
+        return true
+    end
+
+    local thread = coroutine.running()
+    local done = false
+    local yielded = false
+    local conn
+
+    local function finish(ok)
+        if done then return end
+        done = true
+        if conn then
+            conn:Disconnect()
+            conn = nil
+        end
+        if yielded then
+            task.spawn(thread, ok)
+        end
+    end
+
+    conn = tool.AncestryChanged:Connect(function()
+        if not running or lp.Character ~= character then
+            finish(not wantEquipped)
+        elseif wantEquipped and not tool.Parent then
+            finish(false)
+        elseif matches() then
+            finish(true)
+        end
+    end)
+
+    task.delay(timeout, function()
+        finish(matches())
+    end)
+
+    if done then
+        return matches()
+    end
+    yielded = true
+    return coroutine.yield()
+end
+
+local function waitEquipped(tool, timeout)
+    return waitToolParent(tool, lp.Character, true, timeout or 0.25)
+end
+
+local function waitUnequipped(tool, timeout)
+    return waitToolParent(tool, lp.Character, false, timeout or 0.15)
 end
 
 local function fireE(tool)
-    local remote = tool and tool:FindFirstChild("Remote")
+    local remote = tool and (tool:FindFirstChild("Remote") or tool:FindFirstChildWhichIsA("RemoteEvent", true))
     if remote then
         remote:FireServer(Enum.KeyCode.E)
         return true
@@ -398,14 +515,18 @@ local function fireE(tool)
     return false
 end
 
-local function settle()
-    if Config.Settle > 0 then
-        task.wait(Config.Settle / 1000)
+local function waitMs(ms)
+    if ms and ms > 0 then
+        waitUntil(os.clock() + ms / 1000)
     end
 end
 
-local parryBusy = false
+local parrySwapping = false
 local lastTrigger = 0
+local queuedParry = false
+local queuedAt = 0
+local parrySeq = 0
+local seenIFrames = setmetatable({}, { __mode = "k" })
 
 local function computeDelay()
     local ms
@@ -417,104 +538,298 @@ local function computeDelay()
         ms = Config.Delay
     end
     if Config.PingComp then
-        ms = ms - telemetry.ping
+        local pingMs = telemetry.smoothPing > 0 and telemetry.smoothPing or telemetry.ping
+        ms = ms - pingMs
     end
     return math.max(ms, 0) / 1000
 end
 
-local function runParry(detectedAt)
-    local humanoid = getHumanoid(lp.Character)
+local function runParry(detectedAt, isChain)
+    local character = lp.Character
+    local humanoid = getHumanoid(character)
     if not humanoid or humanoid.Health <= 0 then return end
 
-    local firedAt
+    local firstFiredAt, lastFiredAt
 
     if Config.ParryMode == "Ivory > Azure" then
         local ivory = equip(TOOL_IVORY)
-        if ivory and waitEquipped(ivory) then
-            settle()
-            fireE(ivory)
-            firedAt = firedAt or os.clock()
-            task.wait(0.01)
-            fireE(ivory)
+        if ivory and waitEquipped(ivory, 0.25) then
+            waitMs(Config.Settle)
+            if fireE(ivory) then
+                local t = os.clock()
+                firstFiredAt = firstFiredAt or t
+                lastFiredAt = t
+            end
+            waitMs(Config.IvoryGap)
+            if fireE(ivory) then
+                lastFiredAt = os.clock()
+            end
         end
     else
-        humanoid:UnequipTools()
-        RunService.Heartbeat:Wait()
+        local azureCheck = findTool(TOOL_AZURE)
+        if azureCheck and azureCheck.Parent == character then
+            humanoid:UnequipTools()
+            waitUnequipped(azureCheck, 0.15)
+        end
     end
 
     local azure = equip(TOOL_AZURE)
-    if azure and waitEquipped(azure) then
-        settle()
-        fireE(azure)
-        firedAt = firedAt or os.clock()
+    if azure and waitEquipped(azure, 0.25) then
+        waitMs(Config.Settle)
+        if fireE(azure) then
+            local t = os.clock()
+            firstFiredAt = firstFiredAt or t
+            lastFiredAt = t
+        end
     end
 
-    if firedAt then
+    if firstFiredAt then
         telemetry.parries = telemetry.parries + 1
-        telemetry.latency = (firedAt - detectedAt) * 1000
+        if isChain then
+            telemetry.chains = telemetry.chains + 1
+        end
+        telemetry.latency = (firstFiredAt - detectedAt) * 1000
+        telemetry.fullSwap = ((lastFiredAt or firstFiredAt) - detectedAt) * 1000
         if refreshStatus then refreshStatus() end
     end
 end
 
-local function triggerParry()
-    local now = os.clock()
-    if parryBusy or now - lastTrigger < Config.Cooldown / 1000 then return end
+local function triggerParry(iframe, force)
+    if not force and not Config.AutoParry then return end
 
-    parryBusy = true
+    if iframe ~= nil then
+        if seenIFrames[iframe] then return end
+        seenIFrames[iframe] = true
+    end
+
+    local now = os.clock()
+    if parrySwapping then
+        if Config.ComboParry and iframe ~= nil and (now - lastTrigger) >= 0.04 then
+            queuedParry = true
+            queuedAt = now
+        end
+        return
+    end
+
+    if not force and (now - lastTrigger) < Config.Cooldown / 1000 then
+        return
+    end
+
+    local prevTool
+    local char = lp.Character
+    if char then
+        local held = char:FindFirstChildOfClass("Tool")
+        if held and held.Name ~= TOOL_IVORY and held.Name ~= TOOL_AZURE then
+            prevTool = held
+        end
+    end
+
+    parrySwapping = true
     Shared.parryBusy = true
     lastTrigger = now
-    telemetry.ping = getPing()
+    queuedParry = false
+    parrySeq = parrySeq + 1
+    local mySeq = parrySeq
+
+    samplePing()
 
     task.spawn(function()
         local delay = computeDelay()
-        if delay > 0 then task.wait(delay) end
-
-        local ok, err = pcall(runParry, now)
-        if not ok then
-            warn("[xTime] parry error: " .. tostring(err))
+        if delay > 0 then
+            waitUntil(now + delay)
         end
 
-        parryBusy = false
-        Shared.parryBusy = false
+        if running then
+            local ok, err = pcall(runParry, now, false)
+            if not ok then
+                warn("[xTime] parry error: " .. tostring(err))
+            end
+        end
+
+        local chainsRun = 0
+        while running and Config.AutoParry and Config.ComboParry and queuedParry and chainsRun < 2 do
+            chainsRun = chainsRun + 1
+            local chainDetectedAt = queuedAt
+            queuedParry = false
+
+            local nextAllowed = lastTrigger + Config.Cooldown / 1000
+            if nextAllowed > os.clock() then
+                waitUntil(nextAllowed)
+            end
+            if not (running and Config.AutoParry) then break end
+
+            lastTrigger = os.clock()
+            samplePing()
+
+            local okChain, errChain = pcall(runParry, chainDetectedAt, true)
+            if not okChain then
+                warn("[xTime] parry chain error: " .. tostring(errChain))
+            end
+        end
+
+        parrySwapping = false
+
+        task.delay(0.15, function()
+            if parrySeq == mySeq and not parrySwapping then
+                Shared.parryBusy = false
+            end
+        end)
+
+        if Config.ReturnWeapon and prevTool and prevTool.Parent then
+            task.delay(Config.ReturnDelay / 1000, function()
+                if running and parrySeq == mySeq and not parrySwapping and prevTool.Parent then
+                    local currentChar = lp.Character
+                    local currentHum = getHumanoid(currentChar)
+                    if currentHum and currentHum.Health > 0 and prevTool.Parent ~= currentChar then
+                        currentHum:EquipTool(prevTool)
+                    end
+                end
+            end)
+        end
     end)
 end
 
-local function matchesTrigger(instance)
-    local id
-    if instance:IsA("ParticleEmitter") then
-        id = instance.Texture
-    elseif instance:IsA("MeshPart") or instance:IsA("SpecialMesh") then
-        id = instance.MeshId
+forceTestParry = function()
+    triggerParry(nil, true)
+end
+
+local function hasTriggerId(id)
+    if type(id) ~= "string" or id == "" then return false end
+    local pos = 1
+    while true do
+        local s, e = string.find(id, TRIGGER_ID, pos, true)
+        if not s then return false end
+        local prev = s > 1 and string.byte(id, s - 1) or 0
+        local nextB = e < #id and string.byte(id, e + 1) or 0
+        if not ((prev >= 48 and prev <= 57) or (nextB >= 48 and nextB <= 57)) then
+            return true
+        end
+        pos = e + 1
     end
-    return id ~= nil and string.match(id, "%d+") == TRIGGER_ID
+end
+
+local function getEffectProp(instance)
+    if instance:IsA("ParticleEmitter") then
+        return "Texture"
+    elseif instance:IsA("MeshPart") or instance:IsA("SpecialMesh") then
+        return "MeshId"
+    elseif instance:IsA("Decal") or instance:IsA("Texture") then
+        return "Texture"
+    elseif instance:IsA("ImageLabel") or instance:IsA("ImageButton") then
+        return "Image"
+    end
+    return nil
+end
+
+local function findIFrame(instance, character)
+    local cur = instance.Parent
+    for _ = 1, 3 do
+        if not cur or cur == character then
+            return nil
+        end
+        if cur.Name == "IFrame" and cur:IsDescendantOf(character) then
+            return cur
+        end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local characterConnections = {}
+local watchedEffects = setmetatable({}, { __mode = "k" })
+
+local function bindEmitterEnabled(instance)
+    if not instance:IsA("ParticleEmitter") or watchedEffects[instance] then
+        return
+    end
+    watchedEffects[instance] = true
+    characterConnections[#characterConnections + 1] = instance:GetPropertyChangedSignal("Enabled"):Connect(function()
+        if running and Config.AutoParry and instance.Enabled and instance.Parent then
+            triggerParry(nil)
+        end
+    end)
+end
+
+local function watchEffect(instance, iframe)
+    local prop = getEffectProp(instance)
+    if not prop then return end
+
+    if hasTriggerId(instance[prop]) then
+        triggerParry(iframe)
+        bindEmitterEnabled(instance)
+        return
+    end
+
+    local resolved = false
+    local propConn
+
+    local function checkProp()
+        if resolved or not running or not instance.Parent then
+            if propConn then
+                propConn:Disconnect()
+                propConn = nil
+            end
+            return
+        end
+        if hasTriggerId(instance[prop]) then
+            resolved = true
+            if propConn then
+                propConn:Disconnect()
+                propConn = nil
+            end
+            if Config.AutoParry then
+                triggerParry(iframe)
+            end
+            bindEmitterEnabled(instance)
+        end
+    end
+
+    propConn = instance:GetPropertyChangedSignal(prop):Connect(checkProp)
+    characterConnections[#characterConnections + 1] = propConn
+
+    task.defer(checkProp)
+    task.delay(0.3, function()
+        resolved = true
+        if propConn then
+            propConn:Disconnect()
+            propConn = nil
+        end
+    end)
 end
 
 local function onDescendantAdded(instance)
     if not Config.AutoParry then return end
 
     local character = lp.Character
-    local parent = instance.Parent
-    if not character or not parent or parent.Name ~= "IFrame" then return end
+    if not character then return end
 
-    local torso = parent.Parent
-    if not (torso and TORSO_NAMES[torso.Name] and torso.Parent == character) then return end
-
-    if not (instance:IsA("ParticleEmitter") or instance:IsA("MeshPart") or instance:IsA("SpecialMesh")) then
+    if instance.Name == "IFrame" then
+        for _, desc in ipairs(instance:GetDescendants()) do
+            watchEffect(desc, instance)
+        end
         return
     end
 
-    if matchesTrigger(instance) then
-        triggerParry()
-    else
-        task.defer(function()
-            if running and instance.Parent and matchesTrigger(instance) then
-                triggerParry()
-            end
-        end)
+    local iframe = findIFrame(instance, character)
+    if iframe then
+        watchEffect(instance, iframe)
     end
 end
 
-local characterConnections = {}
+local function hookBackpack(backpack)
+    for _, connection in ipairs(backpackConnections) do
+        connection:Disconnect()
+    end
+    table.clear(backpackConnections)
+    if not backpack then return end
+
+    refreshToolCache()
+    backpackConnections[1] = backpack.ChildAdded:Connect(trackTool)
+    backpackConnections[2] = backpack.ChildRemoved:Connect(function(child)
+        if child == cachedIvory then cachedIvory = nil end
+        if child == cachedAzure then cachedAzure = nil end
+    end)
+end
 
 local function hookParryCharacter(character)
     for _, connection in ipairs(characterConnections) do
@@ -522,20 +837,47 @@ local function hookParryCharacter(character)
     end
     table.clear(characterConnections)
 
+    parrySwapping = false
+    queuedParry = false
+    parrySeq = parrySeq + 1
+    Shared.parryBusy = false
+    refreshToolCache()
+
     characterConnections[1] = character.DescendantAdded:Connect(onDescendantAdded)
     characterConnections[2] = character.ChildAdded:Connect(function(child)
-        if Config.AutoParry and Config.AzureAutoE and not parryBusy
+        trackTool(child)
+        if Config.AutoParry and Config.AzureAutoE and not parrySwapping and not Shared.parryBusy
             and child:IsA("Tool") and child.Name == TOOL_AZURE then
             task.delay(Config.Settle / 1000, fireE, child)
         end
     end)
+    characterConnections[3] = character.ChildRemoved:Connect(function(child)
+        if child == cachedIvory then cachedIvory = nil end
+        if child == cachedAzure then cachedAzure = nil end
+    end)
 end
 
 onCleanup(function()
+    parrySwapping = false
+    queuedParry = false
+    Shared.parryBusy = false
     for _, connection in ipairs(characterConnections) do
         connection:Disconnect()
     end
+    table.clear(characterConnections)
+    for _, connection in ipairs(backpackConnections) do
+        connection:Disconnect()
+    end
+    table.clear(backpackConnections)
 end)
+
+bind(lp.ChildAdded, function(child)
+    if child:IsA("Backpack") then
+        hookBackpack(child)
+    end
+end)
+local initialBackpack = lp:FindFirstChildOfClass("Backpack")
+if initialBackpack then hookBackpack(initialBackpack) end
 
 bind(lp.CharacterAdded, hookParryCharacter)
 if lp.Character then hookParryCharacter(lp.Character) end
@@ -2487,48 +2829,103 @@ local ParryTab = CombatGroup:Tab({ Title = "Auto Parry", Icon = "shield-check" }
 
 local ParryMain = group(ParryTab, "Auto Parry", "shield")
 addToggle(ParryMain, "AutoParry", "Enable Auto Parry",
-    "Detects the incoming-attack warning on your character and presses E for you.")
+    "Detects the IFrame telegraph on your character and parries automatically.")
 addHotkey(ParryMain, "ParryKey", "Hotkey: Auto Parry", "F", "AutoParry")
 addDropdown(ParryMain, "ParryMode", "Parry mode",
-    "\"Ivory > Azure\" fires Ivory twice, then swaps to Azure. \"Azure only\" just uses Azure.",
+    "\"Ivory > Azure\" double-fires Ivory then swaps to Azure. \"Azure only\" parries with Azure.",
     { "Ivory > Azure", "Azure only" })
+addToggle(ParryMain, "ComboParry", "Combo / Chain Parry",
+    "Catches rapid multi-hit boss combos by queueing new IFrame attacks mid-swap.")
+addToggle(ParryMain, "ReturnWeapon", "Swap back to main weapon",
+    "Re-equips the weapon you were holding before the parry after Return delay.")
 addToggle(ParryMain, "AzureAutoE", "Auto-press E when I equip Azure",
-    "If you pick up Azure by hand while Auto Parry is ON, E is pressed for you.")
+    "Presses E automatically if you equip Azure manually while Auto Parry is ON.")
+ParryMain:Button({
+    Title = "Test Parry Now",
+    Desc = "Runs one parry swap right now so you can verify your tools and swap speed.",
+    Callback = function()
+        if forceTestParry then
+            forceTestParry()
+        end
+    end,
+})
 
 local ParryPresets = group(ParryTab, "Quick presets", "sliders-horizontal")
 ParryPresets:Button({
-    Title = "Perfect",
-    Desc = "Instant reaction, ping compensated.",
+    Title = "God / Rage (Ultra Fast)",
+    Desc = "Minimum settle and gap, ping compensated, combo chain enabled.",
     Callback = function()
         setUI("Delay", 0)
         setUI("Humanize", false)
         setUI("PingComp", true)
-        setUI("Cooldown", 0)
-        setUI("Settle", 25)
-        notify("Preset", "Perfect applied", 2, "zap")
+        setUI("Settle", 10)
+        setUI("IvoryGap", 8)
+        setUI("Cooldown", 80)
+        setUI("ComboParry", true)
+        notify("Preset", "God / Rage applied", 2, "zap")
     end,
 })
 ParryPresets:Button({
-    Title = "Legit",
+    Title = "Perfect (Tunable)",
+    Desc = "Balanced fast swap, ping compensated, ready for fine-tuning.",
+    Callback = function()
+        setUI("Delay", 0)
+        setUI("Humanize", false)
+        setUI("PingComp", true)
+        setUI("Settle", 15)
+        setUI("IvoryGap", 10)
+        setUI("Cooldown", 150)
+        setUI("ComboParry", true)
+        notify("Preset", "Perfect applied", 2, "check")
+    end,
+})
+ParryPresets:Button({
+    Title = "Legit (90-180 ms)",
     Desc = "Random 90-180 ms delay so it looks more human.",
     Callback = function()
+        setUI("ParryMode", "Ivory > Azure")
         setUI("Humanize", true)
         setUI("HumanizeMin", 90)
         setUI("HumanizeMax", 180)
         setUI("PingComp", false)
+        setUI("Settle", 25)
+        setUI("IvoryGap", 15)
         setUI("Cooldown", 400)
         notify("Preset", "Legit applied", 2, "user")
     end,
 })
 
+local ParryTune = group(ParryTab, "Tune timing", "wrench")
+addSlider(ParryTune, "TuneStep", "Tune step (ms)", "Amount added or subtracted per button press.", 1, 20, 1)
+ParryTune:Button({
+    Title = "Parry broke / too early (+ delay)",
+    Desc = "Increases reaction delay by Tune step.",
+    Callback = function()
+        local v = math.clamp(Config.Delay + Config.TuneStep, 0, 500)
+        setUI("Delay", v)
+        notify("Auto Parry", "Delay -> " .. v .. " ms", 2, "arrow-up")
+    end,
+})
+ParryTune:Button({
+    Title = "Got hit / too late (- delay)",
+    Desc = "Decreases reaction delay by Tune step.",
+    Callback = function()
+        local v = math.clamp(Config.Delay - Config.TuneStep, 0, 500)
+        setUI("Delay", v)
+        notify("Auto Parry", "Delay -> " .. v .. " ms", 2, "arrow-down")
+    end,
+})
+
 local ParryTiming = group(ParryTab, "Timing (advanced)", "timer", false)
-addSlider(ParryTiming, "Delay", "Reaction delay (ms)", "Wait this long after the warning appears.", 0, 300, 5)
-addToggle(ParryTiming, "PingComp", "Ping compensation", "Subtracts your ping from the delay.")
-addToggle(ParryTiming, "Humanize", "Random delay", "Uses a random delay between Min and Max below.")
-addSlider(ParryTiming, "HumanizeMin", "Random delay: min (ms)", nil, 0, 400, 5)
-addSlider(ParryTiming, "HumanizeMax", "Random delay: max (ms)", nil, 0, 400, 5)
-addSlider(ParryTiming, "Settle", "Equip wait (ms)", "Short wait after equipping a tool before pressing E.", 0, 100, 5)
-addSlider(ParryTiming, "Cooldown", "Cooldown (ms)", "Blocks duplicate triggers.", 50, 1000, 10)
+addSlider(ParryTiming, "Delay", "Reaction delay (ms)", "Wait this long after the telegraph appears (frame-accurate).", 0, 500, 1)
+addToggle(ParryTiming, "PingComp", "Ping compensation", "Subtracts smoothed live ping from the reaction delay.")
+addToggle(ParryTiming, "Humanize", "Humanize (random delay)", "Uses a random delay between Min and Max.")
+addSlider(ParryTiming, "HumanizeMin", "Humanize min (ms)", nil, 0, 400, 5)
+addSlider(ParryTiming, "HumanizeMax", "Humanize max (ms)", nil, 0, 400, 5)
+addSlider(ParryTiming, "Settle", "Equip settle (ms)", "Wait after equipping a Periastron before firing E.", 0, 100, 1)
+addSlider(ParryTiming, "IvoryGap", "Ivory double-tap gap (ms)", "Time between the two Ivory E presses.", 0, 50, 1)
+addSlider(ParryTiming, "Cooldown", "Trigger cooldown (ms)", "Minimum time between separate attacks.", 50, 1000, 10)
+addSlider(ParryTiming, "ReturnDelay", "Weapon return delay (ms)", "How long to keep Azure out before swapping back to your main weapon.", 100, 1500, 25)
 
 local ParryStats = group(ParryTab, "Stats", "activity")
 local ParryStatus = ParryStats:Paragraph({ Title = "Live stats", Desc = "-" })
@@ -2536,19 +2933,22 @@ local ParryStatus = ParryStats:Paragraph({ Title = "Live stats", Desc = "-" })
 refreshStatus = function()
     pcall(function()
         ParryStatus:SetDesc(string.format(
-            "Parries: %d\nReaction time: %s\nPing: %d ms",
+            "Parries: %d  (Combo chains: %d)\nReaction (detect -> 1st E): %s\nFull swap (detect -> Azure E): %s\nPing: %d ms  (avg %d ms)",
             telemetry.parries,
+            telemetry.chains,
             telemetry.latency and string.format("%.0f ms", telemetry.latency) or "-",
-            telemetry.ping
+            telemetry.fullSwap and string.format("%.0f ms", telemetry.fullSwap) or "-",
+            telemetry.ping,
+            math.floor(telemetry.smoothPing + 0.5)
         ))
     end)
 end
 
 task.spawn(function()
     while running do
-        telemetry.ping = getPing()
+        if samplePing then samplePing() end
         refreshStatus()
-        task.wait(1)
+        task.wait(0.5)
     end
 end)
 end
