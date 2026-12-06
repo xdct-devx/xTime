@@ -2307,7 +2307,7 @@ local TPTab = MovementGroup:Tab({ Title = "TP Walk", Icon = "footprints" })
 local TPMain = group(TPTab, "TP Walk", "footprints")
 addToggle(TPMain, "TPWalk", "Enable TP Walk",
     "Moves you forward in small steps while you walk. Works with keyboard and the mobile thumbstick.")
-addHotkey(TPMain, "TPKey", "Hotkey: TP Walk", "Violet", "TPWalk")
+addHotkey(TPMain, "TPKey", "Hotkey: TP Walk", "V", "TPWalk")
 addSlider(TPMain, "TPWalkSpeed", "Extra speed (studs per second)",
     "Added on top of your normal walk speed. Start low (20-40) if the game is strict.", 1, 300, 1)
 end
