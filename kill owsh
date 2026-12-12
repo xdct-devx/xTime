@@ -1,0 +1,253 @@
+-- ==========================================
+--  Joint Cutter  suk (network ownership exploit idk and ok)
+-- ==========================================
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+
+if getgenv().CMDTerminalGUI and getgenv().CMDTerminalGUI.Screen then
+    pcall(function() getgenv().CMDTerminalGUI.Screen:Destroy() end)
+end
+getgenv().CMDTerminalGUI = {}
+
+
+local Config = {
+    Enabled = false,
+    CutCount = 0,
+    Keybind = Enum.KeyCode.K,
+    GuiToggleKey = Enum.KeyCode.RightControl,
+    CutMode = 1,
+}
+
+
+local CutModes = {
+    { Name = "NECK",  Joints = { "Neck" } },
+    { Name = "ARMS",  Joints = { "Left Shoulder", "Right Shoulder", "LeftShoulder", "RightShoulder" } },
+    { Name = "LEGS",  Joints = { "Left Hip", "Right Hip", "LeftHip", "RightHip" } },
+    { Name = "ALL",   Joints = { "Neck", "Left Shoulder", "Right Shoulder", "LeftShoulder", "RightShoulder",
+                                  "Left Hip", "Right Hip", "LeftHip", "RightHip" } },
+}
+
+local function getJointSet()
+    local set = {}
+    for _, n in ipairs(CutModes[Config.CutMode].Joints) do set[n] = true end
+    return set
+end
+
+-- 2. GUI
+local targetParent = (gethui and gethui()) or CoreGui
+local screen = Instance.new("ScreenGui")
+screen.Name = "NPC_Cutter"
+screen.ResetOnSpawn = false
+pcall(function() screen.Parent = targetParent end)
+if not screen.Parent then screen.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+getgenv().CMDTerminalGUI.Screen = screen
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 320, 0, 190)
+mainFrame.Position = UDim2.new(0.5, -160, 0.3, 0)
+mainFrame.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
+mainFrame.BorderSizePixel = 1
+mainFrame.BorderColor3 = Color3.fromRGB(255, 0, 85)
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screen
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 24)
+titleBar.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = mainFrame
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, -10, 1, 0)
+titleText.Position = UDim2.new(0, 8, 0, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "C:\\xTime\\suk"
+titleText.TextColor3 = Color3.fromRGB(255, 80, 80)
+titleText.Font = Enum.Font.Code
+titleText.TextSize = 11
+titleText.TextXAlignment = Enum.TextXAlignment.Left
+titleText.Parent = titleBar
+
+local consoleFrame = Instance.new("Frame")
+consoleFrame.Size = UDim2.new(0.92, 0, 0, 80)
+consoleFrame.Position = UDim2.new(0.04, 0, 0, 32)
+consoleFrame.BackgroundColor3 = Color3.fromRGB(3, 3, 5)
+consoleFrame.BorderColor3 = Color3.fromRGB(255, 0, 85)
+consoleFrame.Parent = mainFrame
+
+local consoleText = Instance.new("TextLabel")
+consoleText.Size = UDim2.new(0.95, 0, 0.95, 0)
+consoleText.Position = UDim2.new(0.025, 0, 0.025, 0)
+consoleText.BackgroundTransparency = 1
+consoleText.TextColor3 = Color3.fromRGB(255, 0, 85)
+consoleText.Font = Enum.Font.Code
+consoleText.TextSize = 10
+consoleText.TextXAlignment = Enum.TextXAlignment.Left
+consoleText.TextYAlignment = Enum.TextYAlignment.Top
+consoleText.Parent = consoleFrame
+
+local ownedNow = 0
+local function updateConsole()
+    consoleText.Text =
+        "[STATUS]  > " .. (Config.Enabled and "CUTTING ACTIVE" or "STOPPED") .. "\n" ..
+        "[TARGET]  > " .. CutModes[Config.CutMode].Name .. "\n" ..
+        "[CUTTABLE]> " .. ownedNow .. " NPC (Highlighted)\n" ..
+        "[CUT]     > " .. Config.CutCount .. " Joints Cut\n" ..
+        "[HOTKEYS] > [K] Toggle | [RightCtrl] Hide"
+end
+updateConsole()
+
+local function makeButton(text, posX, posY, sizeX, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(sizeX, 0, 0, 26)
+    b.Position = UDim2.new(posX, 0, 1, posY)
+    b.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    b.BorderColor3 = color
+    b.Text = text
+    b.TextColor3 = color
+    b.Font = Enum.Font.Code
+    b.TextSize = 11
+    b.Parent = mainFrame
+    return b
+end
+
+local executeBtn = makeButton("> CUT [ OFF ]", 0.04, -62, 0.44, Color3.fromRGB(255, 60, 60))
+local modeBtn = makeButton("> PART: NECK", 0.52, -62, 0.44, Color3.fromRGB(255, 0, 85))
+
+local function toggleCut()
+    Config.Enabled = not Config.Enabled
+    local col = Config.Enabled and Color3.fromRGB(0, 255, 102) or Color3.fromRGB(255, 60, 60)
+    executeBtn.Text = Config.Enabled and "> CUT [ ON ]" or "> CUT [ OFF ]"
+    executeBtn.TextColor3 = col
+    executeBtn.BorderColor3 = col
+    updateConsole()
+end
+
+executeBtn.MouseButton1Click:Connect(toggleCut)
+
+modeBtn.MouseButton1Click:Connect(function()
+    Config.CutMode = Config.CutMode % #CutModes + 1
+    modeBtn.Text = "> PART: " .. CutModes[Config.CutMode].Name
+    updateConsole()
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Config.Keybind then
+        toggleCut()
+    elseif input.KeyCode == Config.GuiToggleKey then
+        mainFrame.Visible = not mainFrame.Visible
+    end
+end)
+
+
+local function getRoot(model)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model.PrimaryPart
+        or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function isOwned(model)
+    local root = getRoot(model)
+    if not root or root.Anchored then return false end
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, root)
+        return ok and res or false
+    end
+   
+    return root.ReceiveAge == 0
+end
+
+local function isNPC(model)
+    if not model or not model:IsA("Model") then return false end
+    if model == LocalPlayer.Character then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+
+local function findJoints(model, jointSet)
+    local list = {}
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("Motor6D") and jointSet[d.Name] then
+            table.insert(list, d)
+        end
+    end
+    return list
+end
+
+
+local highlights = {}
+
+local function setHighlight(model, on)
+    local hl = highlights[model]
+    if on and not hl then
+        hl = Instance.new("Highlight")
+        hl.Adornee = model
+        hl.FillColor = Color3.fromRGB(0, 255, 102)
+        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+        hl.FillTransparency = 0.5
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Parent = screen
+        highlights[model] = hl
+    elseif not on and hl then
+        hl:Destroy()
+        highlights[model] = nil
+    end
+end
+
+
+pcall(function()
+    if sethiddenproperty then
+        sethiddenproperty(LocalPlayer, "SimulationRadius", 9999999)
+        sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 9999999)
+    end
+end)
+
+task.spawn(function()
+    while screen.Parent do
+        task.wait(0.25)
+
+        local jointSet = getJointSet()
+        local seen = {}
+        local count = 0
+
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Humanoid") then
+                local model = obj.Parent
+                if isNPC(model) and isOwned(model) then
+                    local joints = findJoints(model, jointSet)
+                    if #joints > 0 then
+                        seen[model] = true
+                        count += 1
+                        setHighlight(model, true)
+
+                        if Config.Enabled then
+                            for _, j in ipairs(joints) do
+                                local ok = pcall(function() j:Destroy() end)
+                                if ok then Config.CutCount += 1 end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        
+        for model in pairs(highlights) do
+            if not seen[model] then
+                setHighlight(model, false)
+            end
+        end
+
+        ownedNow = count
+        updateConsole()
+    end
+end)
