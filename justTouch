@@ -1,0 +1,266 @@
+getgenv().EnemiesTouchEnabled = false
+
+if getgenv()._InfTouchCleanup then
+    pcall(getgenv()._InfTouchCleanup)
+end
+
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local LP           = Players.LocalPlayer
+
+local HP_THRESHOLD  = 4500
+local REFRESH_DELAY = 0.15
+local firetouch     = firetouchinterest
+
+local cachedParts    = {}
+local lastRefresh    = 0
+local lastEnemiesRef = nil
+local touchLoop      = nil
+local connections    = {}
+
+local COLORS = {
+    background = Color3.fromRGB(16, 16, 22),
+    surface    = Color3.fromRGB(26, 26, 35),
+    stroke     = Color3.fromRGB(48, 48, 62),
+    text       = Color3.fromRGB(235, 235, 245),
+    subtext    = Color3.fromRGB(140, 140, 160),
+    accent     = Color3.fromRGB(88, 200, 130),
+    off        = Color3.fromRGB(70, 70, 86),
+    knob       = Color3.fromRGB(255, 255, 255),
+}
+
+local TWEEN = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function getHP()
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    return hum and hum.Health or math.huge
+end
+
+local function create(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do
+        obj[k] = v
+    end
+    obj.Parent = parent
+    return obj
+end
+
+local screenGui = create("ScreenGui", {
+    Name = "InfTouchGUI",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+if not pcall(function() screenGui.Parent = game:GetService("CoreGui") end) then
+    screenGui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local frame = create("Frame", {
+    Size = UDim2.fromOffset(230, 104),
+    Position = UDim2.fromOffset(40, 40),
+    BackgroundColor3 = COLORS.background,
+    BorderSizePixel = 0,
+    Active = true,
+}, screenGui)
+create("UICorner", { CornerRadius = UDim.new(0, 12) }, frame)
+create("UIStroke", {
+    Thickness = 1,
+    Color = COLORS.stroke,
+    ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+}, frame)
+
+local header = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 38),
+    BackgroundTransparency = 1,
+    Active = true,
+}, frame)
+
+create("Frame", {
+    Size = UDim2.fromOffset(8, 8),
+    Position = UDim2.fromOffset(16, 15),
+    BackgroundColor3 = COLORS.accent,
+    BorderSizePixel = 0,
+}, header)
+create("UICorner", { CornerRadius = UDim.new(1, 0) }, header:FindFirstChildOfClass("Frame"))
+
+create("TextLabel", {
+    Size = UDim2.new(1, -40, 1, 0),
+    Position = UDim2.fromOffset(32, 0),
+    BackgroundTransparency = 1,
+    Text = "Inf Touch",
+    TextColor3 = COLORS.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+}, header)
+
+create("Frame", {
+    Size = UDim2.new(1, -24, 0, 1),
+    Position = UDim2.new(0, 12, 0, 38),
+    BackgroundColor3 = COLORS.stroke,
+    BorderSizePixel = 0,
+}, frame)
+
+local toggleBtn = create("TextButton", {
+    Size = UDim2.new(1, -24, 0, 42),
+    Position = UDim2.fromOffset(12, 50),
+    BackgroundColor3 = COLORS.surface,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Text = "",
+}, frame)
+create("UICorner", { CornerRadius = UDim.new(0, 8) }, toggleBtn)
+
+create("TextLabel", {
+    Size = UDim2.new(1, -70, 1, 0),
+    Position = UDim2.fromOffset(14, 0),
+    BackgroundTransparency = 1,
+    Text = "Infinite Touch",
+    TextColor3 = COLORS.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 13,
+}, toggleBtn)
+
+local switch = create("Frame", {
+    Size = UDim2.fromOffset(40, 22),
+    Position = UDim2.new(1, -54, 0.5, -11),
+    BackgroundColor3 = COLORS.off,
+    BorderSizePixel = 0,
+}, toggleBtn)
+create("UICorner", { CornerRadius = UDim.new(1, 0) }, switch)
+
+local knob = create("Frame", {
+    Size = UDim2.fromOffset(16, 16),
+    Position = UDim2.fromOffset(3, 3),
+    BackgroundColor3 = COLORS.knob,
+    BorderSizePixel = 0,
+}, switch)
+create("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+local function updateButton(state)
+    TweenService:Create(switch, TWEEN, {
+        BackgroundColor3 = state and COLORS.accent or COLORS.off,
+    }):Play()
+    TweenService:Create(knob, TWEEN, {
+        Position = state and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3),
+    }):Play()
+end
+
+local function rebuildCache()
+    local Enemies = workspace:FindFirstChild("Enemies")
+    if not Enemies then
+        table.clear(cachedParts)
+        lastEnemiesRef = nil
+        return
+    end
+
+    local now = os.clock()
+    if Enemies == lastEnemiesRef and now - lastRefresh < REFRESH_DELAY then return end
+    lastRefresh = now
+    lastEnemiesRef = Enemies
+
+    table.clear(cachedParts)
+
+    for _, child in ipairs(Enemies:GetChildren()) do
+        for _, d in ipairs(child:GetDescendants()) do
+            if d:IsA("BasePart") then
+                cachedParts[#cachedParts + 1] = d
+            end
+        end
+    end
+end
+
+local function fireAll(root)
+    for i = 1, #cachedParts do
+        local p = cachedParts[i]
+        if p.Parent then
+            pcall(firetouch, root, p, 0)
+            pcall(firetouch, root, p, 1)
+        end
+    end
+end
+
+local setEnabled
+
+local function startLoop()
+    if touchLoop then return end
+    touchLoop = task.spawn(function()
+        while getgenv().EnemiesTouchEnabled do
+            if getHP() < HP_THRESHOLD then
+                setEnabled(false)
+                break
+            end
+
+            local char = LP.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if root then
+                rebuildCache()
+                fireAll(root)
+            end
+            task.wait()
+        end
+        touchLoop = nil
+    end)
+end
+
+function setEnabled(state)
+    getgenv().EnemiesTouchEnabled = state
+    updateButton(state)
+    if state then startLoop() end
+end
+
+table.insert(connections, toggleBtn.MouseButton1Click:Connect(function()
+    setEnabled(not getgenv().EnemiesTouchEnabled)
+end))
+
+table.insert(connections, toggleBtn.MouseEnter:Connect(function()
+    TweenService:Create(toggleBtn, TWEEN, {
+        BackgroundColor3 = Color3.fromRGB(33, 33, 44),
+    }):Play()
+end))
+
+table.insert(connections, toggleBtn.MouseLeave:Connect(function()
+    TweenService:Create(toggleBtn, TWEEN, {
+        BackgroundColor3 = COLORS.surface,
+    }):Play()
+end))
+
+local dragging, dragStart, startPos = false, nil, nil
+
+local function isPointer(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+
+table.insert(connections, header.InputBegan:Connect(function(input)
+    if isPointer(input) then
+        dragging = true
+        dragStart = input.Position
+        startPos = frame.Position
+    end
+end))
+
+table.insert(connections, UIS.InputChanged:Connect(function(input)
+    if not dragging then return end
+    if input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch then
+        local delta = input.Position - dragStart
+        frame.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end
+end))
+
+table.insert(connections, UIS.InputEnded:Connect(function(input)
+    if isPointer(input) then dragging = false end
+end))
+
+getgenv()._InfTouchCleanup = function()
+    getgenv().EnemiesTouchEnabled = false
+    for _, c in ipairs(connections) do c:Disconnect() end
+    screenGui:Destroy()
+end
